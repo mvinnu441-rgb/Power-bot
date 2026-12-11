@@ -369,6 +369,7 @@ deposit_input = {}
 admin_dep_state = {}
 user_spam_cooldown = {}
 session_buy_state = {}
+bulk_s1_custom_state = {}  # uid -> {iso, unit, stock}: custom Server 1 session quantity
 custom_dep_amt = {}
 _join_cache = {}
 
@@ -1469,7 +1470,10 @@ async def process_purchase(event, category, h, year_str, price_str):
 
     await event.edit(f"{PE_LIGHTNING} <b>Fetching Number (+{phone})...</b>")
     clean_sess = sess if not sess.endswith(".session") else sess[:-8]
-    client = TelegramClient(clean_sess, API_ID, API_HASH)
+    # Use the same admin-managed Telegram API credential pool used during
+    # Server 2 session import; fall back to the primary .env credentials.
+    api_id, api_hash = get_random_api_credentials()
+    client = TelegramClient(clean_sess, int(api_id), api_hash)
 
     try:
         await client.connect()
@@ -6885,6 +6889,30 @@ def sc_title(text):
     return " ".join(out)
 
 
+async def show_server2_categories(event, flow):
+    """Show only locally stocked Server 2 categories."""
+    rows = cur.execute(
+        "SELECT category, COUNT(*) FROM stock WHERE available=1 GROUP BY category ORDER BY category"
+    ).fetchall()
+    counts = {category: count for category, count in rows}
+    bulk = flow == "bulk"
+    btns = []
+    for key, icon, label in CATEGORIES:
+        if key == "fakescam" or (bulk and key in MANUAL_DELIVERY_CATS):
+            continue
+        count = counts.get(key, 0)
+        if count:
+            btns.append([p_btn(f"{icon} {label} ({count})", f"cat|{flow}|{key}", style="success")])
+    if not btns:
+        msg = f"{P_NO} <b>Server 2 stock is empty right now.</b>"
+    else:
+        msg = (f"🏪 <b>Server 2 – Own Stock</b>\n"
+               f"{P_PKG} Select an account category below.\n"
+               f"{P_USDT} Rate: 1 USDT = {P_INR}{get_usdt_rate()}")
+    btns.append([p_btn("⬅️ Back", "catmenu|" + flow)])
+    await safe_show_message(event, msg, buttons=btns)
+
+
 async def _show_categories_core(event, flow):
     uid = event.sender_id
     rows = cur.execute("SELECT category, COUNT(*) FROM stock WHERE available=1 GROUP BY category").fetchall()
@@ -6973,7 +7001,8 @@ async def phase6_callbacks(e, uid, data):
         await show_categories(e, "bulk")
         return True
     if data.startswith("catmenu2|"):
-        await safe_answer_cb(e, "🏪 Server 2: pick a category from the list right below.", alert=False)
+        flow = data.split("|", 1)[1]
+        await show_server2_categories(e, flow)
         return True
     if data in ("cat|single|whatsapp", "cat|single|allapp"):
         await category_chooser(e, data.split("|")[2])
@@ -8818,6 +8847,25 @@ async def bulk_qty_menu(e, uid, srv, key, title, unit, stock, back):
 
 
 # ---------------- Server 1 ----------------
+async def bulk_s1_qty_menu(e, uid, iso, title, unit, stock):
+    """Server 1 session quantity picker: only 3/5/9 plus a custom quantity."""
+    stock = max(0, int(stock))
+    btns = [
+        [Button.inline(f"{n} Sessions · {format_price(uid, unit * n)}", f"bs1b|{iso}|{n}|{unit}")]
+        for n in (3, 5, 9) if n <= stock
+    ]
+    btns.append([Button.inline("✏️ Custom Quantity", f"bs1custom|{iso}|{unit}|{stock}")])
+    btns.append([Button.inline("⬅️ Back", "bs1|1")])
+    await safe_show_message(
+        e,
+        f"🌐 <b>Server 1 – Buy Sessions</b>\n<b>{html.escape(title)}</b>\n"
+        f"📦 Available: <b>{stock}</b>\n💰 Per session: <b>{format_price(uid, unit)}</b>\n\n"
+        "Choose 3, 5, 9 sessions or enter a custom quantity.\n"
+        "<i>Unfilled quantity is refunded automatically.</i>",
+        buttons=btns,
+    )
+
+
 async def bulk_s1_page(e, uid, page=1):
     if not is_server1_online():
         return await safe_show_message(e, f"{P_NO} <b>Server 1 is currently disabled.</b>", buttons=[[Button.inline("Back", "catmenu|bulk")]])
@@ -8838,7 +8886,7 @@ async def bulk_s1_page(e, uid, page=1):
 
 async def bulk_s1_buy(e, uid, iso, n, hint):
     country = next((k for k, v in LZT_COUNTRIES.items() if v[0] == iso), None)
-    n, unit = max(1, min(int(n), BULK_MAX)), int(hint)
+    n, unit = max(1, int(n)), int(hint)
     if not country:
         return await safe_answer_cb(e, "❌ Unknown country.", alert=True)
     if uid in active_lzt_purchases:
@@ -8847,6 +8895,8 @@ async def bulk_s1_buy(e, uid, iso, n, hint):
     if not cached or cached[1] != unit:
         await safe_answer_cb(e, "Price/stock changed. Please pick again.", alert=True)
         return await bulk_s1_page(e, uid, 1)
+    if n > int(cached[0]):
+        return await safe_answer_cb(e, f"Only {int(cached[0])} sessions are currently available.", alert=True)
     total = unit * n
     async with get_user_lock(uid):
         cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (total, uid, total))
@@ -9007,7 +9057,28 @@ async def phase9_callbacks(e, uid, data):
         cached = cached_lzt_stock.get(DEFAULT_FKEY, {}).get(name) if name else None
         if not cached:
             return await safe_answer_cb(e, "No stock cached for this country.", alert=True) or True
-        await bulk_qty_menu(e, uid, 1, iso, f"{LZT_COUNTRIES[name][1]} {name}", cached[1], cached[0], "bs1|1")
+        await bulk_s1_qty_menu(e, uid, iso, f"{LZT_COUNTRIES[name][1]} {name}", cached[1], cached[0])
+        return True
+    if data.startswith("bs1custom|"):
+        _, iso, unit, stock = data.split("|")
+        country = next((k for k, v in LZT_COUNTRIES.items() if v[0] == iso), None)
+        cached = cached_lzt_stock.get(DEFAULT_FKEY, {}).get(country) if country else None
+        if not cached or int(cached[1]) != int(unit):
+            await safe_answer_cb(e, "Price/stock changed. Please choose the country again.", alert=True)
+            await bulk_s1_page(e, uid, 1)
+            return True
+        bulk_s1_custom_state[uid] = {"iso": iso, "unit": int(unit), "stock": int(cached[0])}
+        await safe_show_message(
+            e,
+            f"✏️ <b>Custom Session Quantity</b>\nAvailable: <b>{int(cached[0])}</b>\n"
+            f"Price per session: <b>{format_price(uid, int(unit))}</b>\n\n"
+            "Send the number of sessions you want to buy:",
+            buttons=[[Button.inline("❌ Cancel", "bs1custom_cancel")]],
+        )
+        return True
+    if data == "bs1custom_cancel":
+        bulk_s1_custom_state.pop(uid, None)
+        await bulk_s1_page(e, uid, 1)
         return True
     if data.startswith("bs1b|"):
         _, iso, n, price = data.split("|")
@@ -9048,6 +9119,7 @@ async def handle_start(e):
             return await e.respond(f"{P_OFF} <b>Bot is currently under maintenance.</b> Please try again later.")
 
         session_buy_state.pop(uid, None)
+        bulk_s1_custom_state.pop(uid, None)
         deposit_input.pop(uid, None)
 
         text = e.raw_text or ''
@@ -9206,6 +9278,20 @@ async def handle_all_messages(e):
                 return
             if await handle_phase6_text(e, uid, t):
                 return
+
+        if uid in bulk_s1_custom_state:
+            state = bulk_s1_custom_state[uid]
+            raw_qty = re.sub(r"[^\d]", "", text)
+            try:
+                qty = int(raw_qty)
+                if qty < 1:
+                    raise ValueError
+            except ValueError:
+                return await e.respond(f"{P_NO} Send a valid quantity using numbers only.")
+            if qty > state["stock"]:
+                return await e.respond(f"{P_WARN} Only {state['stock']} sessions are available.")
+            bulk_s1_custom_state.pop(uid, None)
+            return await bulk_s1_buy(e, uid, state["iso"], qty, state["unit"])
 
         if uid in session_buy_state:
             state = session_buy_state[uid]
