@@ -136,22 +136,6 @@ OTP_IGNORE_PHRASES = (
 )
 
 
-def extract_login_code(msgs, start_time):
-    """777000 (Telegram) ke messages me se sirf ASLI login code dhoondta hai."""
-    for m in msgs:
-        if not m.message or not m.date or m.date.timestamp() <= start_time - 30:
-            continue
-        txt = m.message
-        low = txt.lower()
-        mt = re.search(r"(?:login code|verification code|your code)\D{0,10}(\d{4,8})", low)
-        if mt:
-            return mt.group(1)
-        if any(p in low for p in OTP_IGNORE_PHRASES):
-            continue
-        mt = re.search(OTP_REGEX, txt)
-        if mt:
-            return mt.group()
-    return None
 
 
 # ================= PREMIUM EMOJIS =================
@@ -243,7 +227,7 @@ BTN_SESSIONS = "📁 Buy Sessions"
 BTN_WITHDRAW = "🏦 Withdraw"
 BTN_MORE = "➕ More"
 BTN_API = "🔌 Api"
-BTN_MARKET = "🛍️ Buy Channel/Group"
+BTN_MARKET = "🛍️ Buy Channel/Group"   # no longer on the main keyboard; lives in the Buy Account menu (kept so old keyboards still work)
 BTN_DEPOSIT = "💰 Deposit"
 BTN_PROFILE = "👤 My Profile"
 BTN_REFER = "🎁 Refer & Earn"
@@ -363,13 +347,10 @@ db = sqlite3.connect("otp_bot_final.db", check_same_thread=False, timeout=20)
 db.execute("PRAGMA journal_mode=WAL;")
 cur = db.cursor()
 
-active_orders = {}
 waiting_proof = {}
 deposit_input = {}
 admin_dep_state = {}
 user_spam_cooldown = {}
-session_buy_state = {}
-bulk_s1_custom_state = {}  # uid -> {iso, unit, stock}: custom Server 1 session quantity
 custom_dep_amt = {}
 _join_cache = {}
 
@@ -400,24 +381,6 @@ def setup_db():
         terms_accepted INTEGER DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-    CREATE TABLE IF NOT EXISTS stock (
-        phone TEXT PRIMARY KEY,
-        session_file TEXT,
-        country_name TEXT,
-        country_icon TEXT DEFAULT '🌍',
-        account_year INTEGER,
-        category TEXT DEFAULT 'Good',
-        price INTEGER,
-        available INTEGER DEFAULT 1,
-        twofa TEXT DEFAULT 'None',
-        added_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS auto_prices (
-        country TEXT,
-        year TEXT,
-        price INTEGER,
-        PRIMARY KEY (country, year)
-    );
     CREATE TABLE IF NOT EXISTS deposits (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER,
@@ -456,17 +419,6 @@ def setup_db():
         p_stats INTEGER DEFAULT 0,
         p_bal INTEGER DEFAULT 0,
         p_settings INTEGER DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS custom_countries (
-        code TEXT PRIMARY KEY,
-        name TEXT,
-        flag TEXT
-    );
-    CREATE TABLE IF NOT EXISTS pending_orders (
-        phone TEXT PRIMARY KEY,
-        user_id INTEGER,
-        price INTEGER,
-        created REAL
     );
     CREATE TABLE IF NOT EXISTS api_credentials (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -531,33 +483,6 @@ def setup_db():
         note TEXT,
         date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
-    CREATE TABLE IF NOT EXISTS manual_sell_requests (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        kind TEXT,
-        phone TEXT,
-        details TEXT,
-        status TEXT DEFAULT 'pending',
-        date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE IF NOT EXISTS virtual_orders (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        kind TEXT,
-        service TEXT,
-        service_name TEXT,
-        country_id TEXT,
-        country_name TEXT,
-        provider_id TEXT,
-        phone TEXT,
-        cost REAL,
-        price INTEGER,
-        status TEXT DEFAULT 'waiting',
-        code TEXT,
-        msg_id INTEGER DEFAULT 0,
-        extra TEXT DEFAULT '0',
-        created REAL
-    );
     CREATE TABLE IF NOT EXISTS sell_country_prices (
         iso TEXT PRIMARY KEY,
         price_usd REAL,
@@ -597,27 +522,10 @@ except sqlite3.OperationalError:
     pass
 
 try:
-    cur.execute("UPDATE stock SET category='spam_free' WHERE category IS NULL OR category NOT IN ('spam_free','limit_spam','premium','whatsapp','allapp','fakescam')")
     db.commit()
 except sqlite3.OperationalError:
     pass
 
-try:
-    cols = [r[1] for r in cur.execute("PRAGMA table_info(auto_prices)").fetchall()]
-    if 'category' not in cols:
-        cur.execute("ALTER TABLE auto_prices RENAME TO auto_prices_old")
-        cur.execute("""CREATE TABLE auto_prices (
-            category TEXT,
-            country TEXT,
-            year TEXT,
-            price INTEGER,
-            PRIMARY KEY (category, country, year)
-        )""")
-        cur.execute("INSERT INTO auto_prices (category, country, year, price) SELECT 'spam_free', country, year, price FROM auto_prices_old")
-        cur.execute("DROP TABLE auto_prices_old")
-        db.commit()
-except sqlite3.OperationalError:
-    pass
 
 
 def _add_column(table, column, ddl):
@@ -638,22 +546,10 @@ for _t, _c, _d in [
     ("users", "username", "TEXT DEFAULT ''"),
     ("users", "first_name", "TEXT DEFAULT ''"),
     ("upi_orders", "created_ts", "REAL DEFAULT 0"),
-    ("orders", "server", "TEXT DEFAULT 'Server 2'"),
+    ("orders", "server", "TEXT DEFAULT 'Other'"),
     ("orders", "item_ref", "TEXT"),
     ("users", "pref_curr", f"TEXT DEFAULT '{DEFAULT_CURRENCY}'"),
     ("upi_orders", "qr_msg_id", "INTEGER DEFAULT 0"),
-    ("stock", "seller_id", "INTEGER"),
-    ("stock", "spam_status", "TEXT DEFAULT 'clean'"),
-    ("stock", "has_premium", "INTEGER DEFAULT 0"),
-    ("stock", "origin", "TEXT DEFAULT ''"),
-    ("stock", "breakout_days", "INTEGER DEFAULT 0"),
-    ("stock", "has_mail", "INTEGER DEFAULT 0"),
-    ("stock", "dc_id", "INTEGER DEFAULT 0"),
-    ("stock", "gifts", "INTEGER DEFAULT 0"),
-    ("stock", "stars", "INTEGER DEFAULT 0"),
-    ("stock", "is_admin_acc", "INTEGER DEFAULT 0"),
-    ("stock", "app_name", "TEXT DEFAULT ''"),
-    ("stock", "delivery_data", "TEXT DEFAULT ''"),
 ]:
     try:
         _add_column(_t, _c, _d)
@@ -664,45 +560,14 @@ for _t, _c, _d in [
 # ================= COUNTRY HASH HELPERS =================
 # Telegram callback data max 64 bytes hota hai. Lambe country naam seedha button me bhejne par fail hote the.
 # Isliye poore naam ka chhota hash bhejte hain aur DB se EXACT naam wapas nikalte hain.
-def country_hash(name):
-    return hashlib.md5(str(name).encode("utf-8")).hexdigest()[:10]
 
 
-def resolve_country(category, h):
-    """Stock ke us category me se exact country naam nikalta hai."""
-    rows = cur.execute("SELECT DISTINCT country_name FROM stock WHERE category=?", (category,)).fetchall()
-    for (n,) in rows:
-        if country_hash(n) == h:
-            return n
-    return None
 
 
-def all_country_names(category):
-    names = set(v[0] for v in COUNTRY_CODES.values())
-    for (c,) in cur.execute("SELECT DISTINCT country_name FROM stock WHERE category=?", (category,)).fetchall():
-        names.add(c)
-    for (c,) in cur.execute("SELECT DISTINCT name FROM custom_countries").fetchall():
-        names.add(c)
-    return names
 
 
-def resolve_any_country(category, h):
-    """Admin panel ke liye: stock + built-in + custom saare countries me se exact naam."""
-    for n in all_country_names(category):
-        if country_hash(n) == h:
-            return n
-    return None
 
 
-def find_existing_price(country, category, year=None):
-    """Same EXACT naam + same category ka price. Pehle same year, nahi to us naam ka koi bhi."""
-    if year is not None:
-        r = cur.execute("SELECT price FROM stock WHERE country_name=? AND category=? AND account_year=? LIMIT 1",
-                        (country, category, int(year))).fetchone()
-        if r:
-            return r[0]
-    r = cur.execute("SELECT price FROM stock WHERE country_name=? AND category=? LIMIT 1", (country, category)).fetchone()
-    return r[0] if r else None
 
 
 # ================= HELPER FUNCTIONS =================
@@ -844,35 +709,12 @@ COUNTRY_CODES = {
 }
 
 
-def get_flag_by_country_name(name):
-    for code, (c_name, c_flag) in COUNTRY_CODES.items():
-        if c_name == name:
-            return c_flag
-    try:
-        row = cur.execute("SELECT flag FROM custom_countries WHERE name=?", (name,)).fetchone()
-        if row:
-            return row[0]
-        row = cur.execute("SELECT country_icon FROM stock WHERE country_name=? LIMIT 1", (name,)).fetchone()
-        if row and row[0]:
-            return row[0]
-    except Exception:
-        pass
-    return "🌍"
 
 
 def get_country_info(phone):
     phone = str(phone).replace(' ', '').replace('+', '')
     if not phone:
         return "Unknown", "🌍"
-
-    try:
-        customs = cur.execute("SELECT code, name, flag FROM custom_countries").fetchall()
-        customs.sort(key=lambda x: len(x[0]), reverse=True)
-        for code, name, flag in customs:
-            if phone.startswith(code):
-                return name, flag
-    except Exception:
-        pass
 
     for length in (3, 2, 1):
         prefix = phone[:length]
@@ -991,7 +833,6 @@ def get_persistent_menu(uid):
         [KeyboardButton(BTN_REFER), KeyboardButton(BTN_PROMO)],
         [KeyboardButton(BTN_STATS), KeyboardButton(BTN_SUPPORT)],
         [KeyboardButton(BTN_MORE), KeyboardButton(BTN_API)],
-        [KeyboardButton(BTN_MARKET)],
     ]
     if is_admin(uid):
         rows.append([KeyboardButton(BTN_ADMIN)])
@@ -1270,94 +1111,14 @@ async def approve_deposit(dep_id, amt):
     return t_uid, method, prev_bal
 
 
-# ================= BUYING FLOW =================
-CATEGORIES = [
-    ("spam_free", "🟢", "Spam Free"),
-    ("limit_spam", "🔴", "Limit / Spam"),
-    ("premium",   "🔵", "Premium"),
-    ("whatsapp",  "🟩", "WhatsApp Account"),
-    ("allapp",    "📱", "All App Acc"),
-    ("fakescam",  "🎭", "Fake/Scam Tag"),
-]
-# Categories that are delivered as text/credentials (no Telegram session / OTP polling)
-MANUAL_DELIVERY_CATS = {"whatsapp", "allapp"}
-CATEGORY_MAP = {k: (icon, label) for k, icon, label in CATEGORIES}
 
 
-def cat_label(cat):
-    icon, label = CATEGORY_MAP.get(cat, ("⚪", cat or "Unknown"))
-    return f"{icon} {label}"
 
 
-def cat_icon(cat):
-    return CATEGORY_MAP.get(cat, ("⚪", cat or "Unknown"))[0]
 
 
-async def show_countries(event, flow, category, page=1):
-    limit = 10
-    offset = (page - 1) * limit
-
-    total_row = cur.execute("SELECT COUNT(DISTINCT country_name) FROM stock WHERE available=1 AND category=?", (category,)).fetchone()
-    total = total_row[0] if total_row else 0
-    # Har EXACT country naam alag row
-    rows = cur.execute("SELECT MIN(country_icon), country_name, COUNT(*) FROM stock WHERE available=1 AND category=? GROUP BY country_name ORDER BY country_name ASC LIMIT ? OFFSET ?", (category, limit, offset)).fetchall()
-
-    if not rows and page == 1:
-        err_msg = f"{P_NO} <b>{cat_label(category)}: Stock is Empty right now. Check back later!</b>"
-        btns = [[Button.inline("⬅️ Back", f"catmenu|{flow}")]]
-        if isinstance(event, events.CallbackQuery.Event):
-            return await event.edit(err_msg, buttons=btns)
-        else:
-            return await event.respond(err_msg, buttons=btns)
-
-    title = f"{PE_LIGHTNING} <b>Bulk Sessions Menu</b>" if flow == 'bulk' else f"{PE_HEART} <b>Single Account Menu</b>"
-    msg = (f"{title}\n📦 Type: {cat_label(category)}\n\n"
-           f"{P_GLOBE} <b>Select a region below to view available numbers (Page {page}).</b>\n"
-           f"{P_USDT} Rate: 1 USDT = {P_INR}{get_usdt_rate()}\n\n")
-
-    btns = []
-    for (i, n, c) in rows:
-        btns.append([Button.inline(f"{i} {n} ({c})", f"bc|{flow}|{category}|{country_hash(n)}")])
-
-    nav = []
-    if page > 1:
-        nav.append(Button.inline("Prev", f"pg_c|{flow}|{category}|{page-1}"))
-    if offset + limit < total:
-        nav.append(Button.inline("Next", f"pg_c|{flow}|{category}|{page+1}"))
-    if nav:
-        btns.append(nav)
-    btns.append([Button.inline("⬅️ Back", f"catmenu|{flow}")])
-    btns.append([Button.inline("Cancel", "cancel_action")])
-
-    if isinstance(event, events.CallbackQuery.Event):
-        await event.edit(msg, buttons=btns)
-    else:
-        await event.respond(msg, buttons=btns)
 
 
-async def show_years(event, flow, category, h):
-    country = resolve_country(category, h)
-    if not country:
-        return await event.answer("❌ Stock changed, please go back and reselect.", alert=True)
-
-    rows = cur.execute("SELECT account_year, price, COUNT(*) FROM stock WHERE available=1 AND category=? AND country_name=? GROUP BY account_year, price ORDER BY account_year DESC, price ASC", (category, country)).fetchall()
-    if not rows:
-        return await event.answer("❌ Out of stock for this country.", alert=True)
-
-    uid = event.sender_id
-    disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
-    discount = disc_row[0] if disc_row else 0
-
-    msg = f"{PE_FLOWER} <b>Select Account Year</b>\n📦 Type: {cat_label(category)}\n{P_GLOBE} Country: <b>{html.escape(country)}</b>\n\n"
-    btns = []
-
-    for (y, p, c) in rows:
-        disp_p = p if discount == 0 else int(p * (100 - discount) / 100)
-        disc_text = f" (-{discount}%)" if discount > 0 else ""
-        btns.append([Button.inline(f"{y} | ₹{disp_p}{disc_text} | {c}", f"by|{flow}|{category}|{h}|{y}|{p}")])
-
-    btns.append([Button.inline("Back to Countries", f"pg_c|{flow}|{category}|1")])
-    await event.edit(msg, buttons=btns)
 
 
 def mask_phone(phone):
@@ -1365,360 +1126,28 @@ def mask_phone(phone):
     return f"{p[:2]}•••{p[-4:]}" if len(p) > 6 else p
 
 
-def usd_inr(inr):
-    return f"${to_usd(inr):.2f} • {P_INR}{inr}"
 
 
-def user_final_price(uid, base):
-    row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
-    d = row[0] if row else 0
-    return base if d == 0 else int(base * (100 - d) / 100)
 
 
-async def show_account_info(event, category, h, year, price_str):
-    country = resolve_country(category, h)
-    if not country:
-        return await event.answer("❌ Stock changed, please go back and reselect.", alert=True)
-
-    uid, base = event.sender_id, int(price_str)
-    row = cur.execute("SELECT MIN(country_icon), COUNT(*) FROM stock WHERE available=1 AND category=? AND country_name=? AND account_year=? AND price=?", (category, country, int(year), base)).fetchone()
-    if not row or not row[1]:
-        return await event.answer("❌ Out of stock!", alert=True)
-    icon, cnt = row
-    final = user_final_price(uid, base)
-    msg = (f"⚡ <b>{cat_label(category)} Info</b>\n\n"
-           f"🌍 <b>Country :</b> {icon} {html.escape(country)}\n"
-           f"📦 <b>Type :</b> {cat_label(category)}\n"
-           f"💸 <b>Price :</b> {usd_inr(final)}\n"
-           f"📦 <b>Available :</b> {cnt}\n"
-           f"🔍 Reliable | Affordable | Good Quality\n\n"
-           f"⚠️ <b>Important:</b> Please use Graph Manager / Plus Messenger.\n"
-           f"🚫 We are not responsible for any freeze/ban")
-    btns = [[Button.inline("🛒 Buy Now", f"pc|{category}|{h}|{year}|{base}")],
-            [Button.inline("⬅️ Back", f"bc|single|{category}|{h}")]]
-    await event.edit(msg, buttons=btns)
 
 
-async def confirm_purchase(event, category, h, year, price_str):
-    country = resolve_country(category, h)
-    if not country:
-        return await event.answer("❌ Stock changed, please go back and reselect.", alert=True)
-
-    uid, base = event.sender_id, int(price_str)
-    acc = cur.execute("SELECT phone, country_icon, account_year, twofa FROM stock WHERE available=1 AND category=? AND country_name=? AND account_year=? AND price=? ORDER BY phone LIMIT 1", (category, country, int(year), base)).fetchone()
-    if not acc:
-        return await event.answer("❌ Sold out!", alert=True)
-    phone, icon, yr, twofa = acc
-
-    bal_row = cur.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
-    bal = bal_row[0] if bal_row else 0
-    final = user_final_price(uid, base)
-    age_y = max(datetime.now().year - int(yr), 0)
-    has_2fa = "✅ Yes" if twofa and twofa != "None" else "❌ No"
-    after_line = f"💸 After: {usd_inr(bal - final)}" if bal >= final else "💸 After: ⚠️ Insufficient Balance"
-
-    msg = (f"━━━━━━━━━━━━━━━━━━━━\n"
-           f"🛒 <b>PURCHASE CONFIRMATION</b>\n"
-           f"━━━━━━━━━━━━━━━━━━━━\n\n"
-           f"🏷️ {icon} {html.escape(country)}\n"
-           f"📦 Type: {cat_label(category)}\n\n"
-           f"<b>Account Details:</b>\n"
-           f"📞 Phone: <code>{mask_phone(phone)}</code>\n"
-           f"⏰ Age: {yr} ({age_y}Y)\n"
-           f"🔐 2FA: {has_2fa}\n\n"
-           f"<b>Payment:</b>\n"
-           f"💰 Price: {usd_inr(final)}\n"
-           f"💵 Balance: {usd_inr(bal)}\n"
-           f"{after_line}\n\n"
-           f"✅ Please use Plus Messenger.\n"
-           f"🚫 We are not responsible for any freeze/ban")
-    btns = [[Button.inline("✅ Confirm Purchase", f"buy_cf|{category}|{h}|{year}|{base}")],
-            [Button.inline("❌ Cancel", "cancel_action")]]
-    await event.edit(msg, buttons=btns)
 
 
-async def process_purchase(event, category, h, year_str, price_str):
-    if category in MANUAL_DELIVERY_CATS:
-        return await process_manual_purchase(event, category, h, year_str, price_str)
-    country = resolve_country(category, h)
-    if not country:
-        return await event.answer("❌ Stock changed, please go back and reselect.", alert=True)
-
-    uid, base_price = event.sender_id, int(price_str)
-
-    disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
-    discount = disc_row[0] if disc_row else 0
-    final_price = base_price if discount == 0 else int(base_price * (100 - discount) / 100)
-
-    async with get_user_lock(uid):
-        row = cur.execute("SELECT phone, session_file, country_icon, account_year, twofa FROM stock WHERE category=? AND country_name=? AND account_year=? AND price=? AND available=1 ORDER BY phone LIMIT 1", (category, country, int(year_str), base_price)).fetchone()
-
-        if not row:
-            return await event.answer("❌ Sold out! Another user just bought this account.", alert=True)
-
-        phone, sess, c_icon, actual_year, twofa_pass = row
-
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (final_price, uid, final_price))
-        if cur.rowcount == 0:
-            return await event.answer(f"❌ Insufficient Balance! Need ₹{final_price}", alert=True)
-
-        cur.execute("UPDATE stock SET available=0 WHERE phone=?", (phone,))
-        # Restart ho jaye to paisa wapas karne ke liye DB me record
-        cur.execute("INSERT OR REPLACE INTO pending_orders (phone, user_id, price, created) VALUES (?,?,?,?)",
-                    (phone, uid, final_price, time.time()))
-        db.commit()
-
-    await event.edit(f"{PE_LIGHTNING} <b>Fetching Number (+{phone})...</b>")
-    clean_sess = sess if not sess.endswith(".session") else sess[:-8]
-    # Use the same admin-managed Telegram API credential pool used during
-    # Server 2 session import; fall back to the primary .env credentials.
-    api_id, api_hash = get_random_api_credentials()
-    client = TelegramClient(clean_sess, int(api_id), api_hash)
-
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            raise Exception("Session dead")
-    except Exception:
-        async with get_user_lock(uid):
-            cur.execute("DELETE FROM stock WHERE phone=?", (phone,))
-            cur.execute("DELETE FROM pending_orders WHERE phone=?", (phone,))
-            cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (final_price, uid))
-            db.commit()
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-        delete_session_files(sess)
-        return await event.edit(f"{P_NO} <b>Account Invalid.</b> Money refunded. Try buying another.")
-
-    msg = (f"{PE_LIGHTNING} <b>Order Active!</b>\n\n"
-           f"{P_PHONE} <b>Phone:</b> <code>{phone}</code>\n"
-           f"{P_FLAG} <b>Country:</b> {c_icon} {html.escape(country)}\n\n"
-           f"🔻 <b>INSTRUCTIONS:</b>\n"
-           f"1. Open Telegram & Add Account\n"
-           f"2. Enter the number above.\n"
-           f"3. {P_WAIT} <b>Please wait!</b> The bot is actively listening for your OTP and will send it automatically once Telegram delivers it.\n\n"
-           f"<i>Note: If no OTP is received within 10 minutes, the bot will auto-cancel and refund your balance automatically.</i>")
-
-    sent_msg = await event.edit(msg)
-
-    active_orders[phone] = {
-        'uid': uid,
-        'client': client, 'sess': sess, 'start_time': time.time(),
-        'paid': False, 'price': final_price, 'country': country, 'year': actual_year,
-        'c_icon': c_icon, 'twofa': twofa_pass, 'msg_id': sent_msg.id
-    }
-    asyncio.create_task(auto_otp_task(phone))
 
 
-def otp_buttons(phone):
-    return [[Button.inline("🔄 Get OTP Again", f"get_otp_again|{phone}")],
-            [Button.inline("🚪 Finish & Logout", f"logout_bot|{phone}")]]
 
 
-def otp_message(order, phone, code, title):
-    twofa_text = (f"{P_2FA} <b>2FA:</b> <code>{html.escape(str(order['twofa']))}</code>"
-                  if order['twofa'] != "None" else f"🔓 <b>2FA:</b> <code>Disabled (No Password)</code>")
-    return (f"{title}\n\n"
-            f"{P_PHONE} <b>Phone:</b> <code>{phone}</code>\n"
-            f"{P_FLAG} <b>Country:</b> {order['c_icon']} {html.escape(order['country'])}\n"
-            f"{P_OTP} <b>OTP:</b> <code>{code}</code>\n"
-            f"{twofa_text}")
 
 
-async def paid_order_cleanup(phone):
-    """OTP milne ke PAID_ORDER_TTL baad bot ka session khud logout + files delete."""
-    await asyncio.sleep(PAID_ORDER_TTL)
-    order = active_orders.pop(phone, None)
-    if not order:
-        return
-    try:
-        await order['client'].log_out()
-    except Exception:
-        pass
-    try:
-        await order['client'].disconnect()
-    except Exception:
-        pass
-    delete_session_files(order['sess'])
-    try:
-        await bot.send_message(order['uid'], f"{P_TIME} <b>Session auto-closed</b> for <code>{phone}</code> (30 min complete). Bot ka session logout ho gaya.")
-    except Exception:
-        pass
 
 
-async def auto_otp_task(phone):
-    if phone not in active_orders:
-        return
-
-    order = active_orders[phone]
-    client = order['client']
-    start_time = order['start_time']
-    uid = order['uid']
-    msg_id = order['msg_id']
-
-    # 777000 (Telegram) ka entity cache me laane ke liye warm-up
-    try:
-        await client.get_dialogs(limit=20)
-    except Exception as ex:
-        logger.warning(f"dialogs warmup {phone}: {ex}")
-
-    while time.time() - start_time < AUTO_CANCEL_SECONDS:
-        if phone not in active_orders:
-            return
-        try:
-            msgs = await client.get_messages(777000, limit=5)
-            code = extract_login_code(msgs, start_time)
-
-            if code:
-                if not order['paid']:
-                    order['paid'] = True
-                    async with get_user_lock(uid):
-                        cur.execute("INSERT INTO orders (user_id, country, year, price, phone, otp) VALUES (?,?,?,?,?,?)", (uid, order['country'], order['year'], order['price'], phone, code))
-                        cur.execute("DELETE FROM stock WHERE phone=?", (phone,))
-                        cur.execute("DELETE FROM pending_orders WHERE phone=?", (phone,))
-                        db.commit()
-
-                    await log_primary_purchase(uid, order['country'], order['price'], order['price'], order['year'], 1)
-                    asyncio.create_task(paid_order_cleanup(phone))
-
-                msg_text = otp_message(order, phone, code, f"{PE_CHECK} <b>Latest OTP Fetched!</b>")
-                try:
-                    await bot.edit_message(uid, msg_id, msg_text, buttons=otp_buttons(phone))
-                except MessageNotModifiedError:
-                    pass
-                except Exception:
-                    await bot.send_message(uid, msg_text, buttons=otp_buttons(phone))
-                return
-        except Exception as ex:
-            logger.warning(f"OTP poll error {phone}: {ex}")
-        await asyncio.sleep(6)
-
-    if phone in active_orders and not active_orders[phone]['paid']:
-        order = active_orders.pop(phone)
-        try:
-            await order['client'].disconnect()
-        except Exception:
-            pass
-
-        async with get_user_lock(uid):
-            cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (order['price'], uid))
-            cur.execute("UPDATE stock SET available=1 WHERE phone=?", (phone,))
-            cur.execute("DELETE FROM pending_orders WHERE phone=?", (phone,))
-            db.commit()
-
-        try:
-            await bot.edit_message(uid, msg_id, f"{P_TIME} <b>Order Expired!</b>\nThe 10-minute limit for <code>{phone}</code> ran out. Your money ({P_INR}{order['price']}) has been automatically refunded.")
-        except Exception:
-            pass
 
 
-async def recover_pending_orders():
-    """Bot restart ke baad: jo orders me OTP nahi aaya tha unka paisa wapas + stock wapas."""
-    rows = cur.execute("SELECT phone, user_id, price FROM pending_orders").fetchall()
-    for phone, uid, price in rows:
-        async with get_user_lock(uid):
-            cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (price, uid))
-            cur.execute("UPDATE stock SET available=1 WHERE phone=?", (phone,))
-            cur.execute("DELETE FROM pending_orders WHERE phone=?", (phone,))
-            db.commit()
-        logger.info(f"Recovered pending order {phone} for {uid}, refunded {price}")
-        try:
-            await bot.send_message(uid, f"{P_WARN} <b>Bot restart ki wajah se order cancel hua.</b>\n{P_INR}{price} aapke balance me refund kar diye gaye.")
-        except Exception:
-            pass
 
 
-async def init_session_purchase(event, category, country, year, price_str):
-    """country yaha RESOLVED exact naam hai (hash nahi)."""
-    uid, price = event.sender_id, int(price_str)
-    stock_row = cur.execute("SELECT COUNT(*) FROM stock WHERE category=? AND country_name=? AND account_year=? AND price=? AND available=1", (category, country, int(year), price)).fetchone()
-    stock = stock_row[0] if stock_row else 0
-    if stock == 0:
-        return await event.answer("❌ Out of stock!", alert=True)
-
-    session_buy_state[uid] = {'category': category, 'country': country, 'year': year, 'price': price, 'stock': stock}
-    disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
-    discount = disc_row[0] if disc_row else 0
-    p_disp = price if discount == 0 else int(price * (100 - discount) / 100)
-
-    msg = (f"{PE_GIFT} <b>Buy {html.escape(country)} ({year}) Sessions</b>\n"
-           f"📦 Type: {cat_label(category)}\n\n"
-           f"{P_MONEY} <b>Price per session:</b> {P_INR}{p_disp}\n"
-           f"{P_PKG} <b>Available Stock:</b> {stock}\n\n"
-           f"👇 <b>Reply to this message</b> with the <b>Number of Sessions</b> you want to buy.")
-    await event.edit(msg, buttons=[[Button.inline("Cancel", "cancel_action")]])
 
 
-async def process_bulk_sessions(event, uid, qty, state, final_cost):
-    category, country, year, price = state['category'], state['country'], int(state['year']), int(state['price'])
-    await event.respond(f"{PE_LIGHTNING} <b>Processing your sessions...</b>")
-
-    async with get_user_lock(uid):
-        rows = cur.execute("SELECT phone, session_file, twofa, account_year FROM stock WHERE category=? AND country_name=? AND account_year=? AND price=? AND available=1 LIMIT ?", (category, country, year, price, qty)).fetchall()
-        if len(rows) < qty:
-            return await event.respond(f"{P_NO} Stock changed during processing. Purchase Cancelled.")
-
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (final_cost, uid, final_cost))
-        if cur.rowcount == 0:
-            return await event.respond(f"{P_NO} Insufficient Balance! Purchase Cancelled.")
-
-        phones = [r[0] for r in rows]
-        placeholders = ",".join("?" for _ in phones)
-        cur.execute(f"UPDATE stock SET available=0 WHERE phone IN ({placeholders})", phones)
-
-        price_per_acc = final_cost // qty
-        for p in phones:
-            cur.execute("INSERT INTO orders (user_id, country, year, price, phone, otp) VALUES (?,?,?,?,?,?)", (uid, country, year, price_per_acc, p, "SESSION_FILES"))
-        db.commit()
-
-    zip_name = f"sessions_{uid}_{int(time.time())}.zip"
-    numbers_txt = ""
-    sent = False
-
-    try:
-        with zipfile.ZipFile(zip_name, 'w') as zf:
-            for phone, sess_file, twofa_pass, y in rows:
-                base_s = sess_file if not sess_file.endswith(".session") else sess_file[:-8]
-                for ext in ['.session', '.session-wal', '.session-shm', '.session-journal']:
-                    src = base_s + ext
-                    if os.path.exists(src):
-                        zf.write(src, os.path.basename(src))
-
-                pass_text = twofa_pass if twofa_pass != "None" else "No_Password"
-                numbers_txt += f"+{phone} | pass:{pass_text}\n"
-
-            numbers_txt += "\n\nPurchased from @Vinnutgsales\n"
-            zf.writestr("numbers.txt", numbers_txt)
-
-        caption = (
-            f"{PE_GIFT} <b>Bulk Purchase Successful!</b>\n\n"
-            f"{P_FLAG} Country: {html.escape(country)}\n"
-            f"📦 Type: {cat_label(category)}\n"
-            f"{P_PKG} Quantity: {qty}\n"
-            f"{P_CARD} Total Paid: {P_INR}{final_cost}\n"
-            f"{P_2FA} 2FA: 2007\n\n"
-            f"<i>(Note: Sessions are safely provided, the bot does not keep them active)</i>")
-
-        await bot.send_file(uid, zip_name, caption=caption)
-        sent = True
-    except Exception as e:
-        logger.error(f"Bulk zip error: {e}")
-        if not sent:
-            # Zip/send fail hua: paisa + stock wapas
-            async with get_user_lock(uid):
-                cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (final_cost, uid))
-                cur.execute(f"UPDATE stock SET available=1 WHERE phone IN ({placeholders})", phones)
-                cur.execute(f"DELETE FROM orders WHERE user_id=? AND otp='SESSION_FILES' AND phone IN ({placeholders})", [uid] + phones)
-                db.commit()
-            await event.respond(f"{P_WARN} Error creating zip: {html.escape(str(e))}\nMoney refunded.")
-    finally:
-        if os.path.exists(zip_name):
-            os.remove(zip_name)
-
-    if sent:
-        await log_primary_purchase(uid, country, price, final_cost, year, qty)
 
 
 # ================= STATS & PROFILE FUNCTIONS =================
@@ -1823,24 +1252,11 @@ async def admin_panel_handler(event):
 
     status_text = "🟢 Bot is ON" if is_bot_online() else "🔴 Bot is OFF"
     total_users = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    total_stock = cur.execute("SELECT COUNT(*) FROM stock WHERE available=1").fetchone()[0]
     pending_deposits = cur.execute("SELECT COUNT(*) FROM deposits WHERE status='pending'").fetchone()[0]
     btns = []
 
     if uid == ADMIN_ID or has_perm(uid, 'p_settings'):
         btns.append([Button.inline(f"Status: {status_text}", "adm_togglebot")])
-
-    r1 = []
-    if uid == ADMIN_ID or has_perm(uid, 'p_add_stock'):
-        r1.append(Button.inline("📦 Add Stock (Category)", "adm_catmenu"))
-    if r1:
-        btns.append(r1)
-
-    r2 = []
-    if uid == ADMIN_ID or has_perm(uid, 'p_manage_stock'):
-        r2.extend([Button.inline("📦 Manage Stock", "adm_managestock"), Button.inline("📦 Auto Price", "adm_autoprice")])
-    if r2:
-        btns.append(r2)
 
     r3 = []
     if uid == ADMIN_ID or has_perm(uid, 'p_stats'):
@@ -1875,7 +1291,6 @@ async def admin_panel_handler(event):
 
     header = (f"{PE_CROWN} <b>ADVANCED ADMIN DASHBOARD</b>\n\n"
               f"{P_USERS} Users: <b>{total_users}</b>\n"
-              f"{P_PKG} Available Stock: <b>{total_stock}</b>\n"
               f"{P_WAIT} Pending Deposits: <b>{pending_deposits}</b>")
     await bot.send_message(event.chat_id, header, buttons=btns)
 
@@ -1897,8 +1312,7 @@ async def edit_admin_menu(event, target_id):
     p = ["✅" if x == 1 else "❌" for x in row]
 
     btns = [
-        [Button.inline(f"Add Stock: {p[0]}", f"adm_tglperm|{target_id}|p_add_stock")],
-        [Button.inline(f"Manage Stock: {p[1]}", f"adm_tglperm|{target_id}|p_manage_stock")],
+        [Button.inline(f"Requests (Number Change): {p[1]}", f"adm_tglperm|{target_id}|p_manage_stock")],
         [Button.inline(f"Stats & Bcast: {p[2]}", f"adm_tglperm|{target_id}|p_stats")],
         [Button.inline(f"Bal & Users: {p[3]}", f"adm_tglperm|{target_id}|p_bal")],
         [Button.inline(f"Settings: {p[4]}", f"adm_tglperm|{target_id}|p_settings")],
@@ -1908,101 +1322,16 @@ async def edit_admin_menu(event, target_id):
     await event.edit(f"✏️ <b>Editing Admin:</b> <code>{target_id}</code>", buttons=btns)
 
 
-async def send_managestock_catmenu(event):
-    btns = [[Button.inline(f"{icon} {label}", f"adm_mscat|{key}")] for key, icon, label in CATEGORIES]
-    btns.append([Button.inline("Back", "adm_adminmain")])
-    await event.edit(f"{PE_LOCATION} <b>Manage Stock</b>\nSelect a category:", buttons=btns)
 
 
-async def send_manage_stock_page(event, category, page):
-    limit = 10
-    offset = (page - 1) * limit
-    rows = cur.execute("SELECT DISTINCT country_name FROM stock WHERE category=? ORDER BY country_name", (category,)).fetchall()
-    total = len(rows)
-    countries = rows[offset:offset+limit]
-
-    btns = []
-    for (c,) in countries:
-        flag = get_flag_by_country_name(c)
-        btns.append([Button.inline(f"{flag} {c}", f"adm_msc|{category}|{country_hash(c)}")])
-
-    nav = []
-    if page > 1:
-        nav.append(Button.inline("Prev", f"adm_mspg|{category}|{page-1}"))
-    if offset + limit < total:
-        nav.append(Button.inline("Next", f"adm_mspg|{category}|{page+1}"))
-    if nav:
-        btns.append(nav)
-    btns.append([Button.inline("Back", "adm_managestock")])
-    if not countries:
-        return await event.edit(f"{PE_LOCATION} <b>Manage Stock</b>\n📦 {cat_label(category)}\n\n{P_NO} Is category me koi stock nahi hai.", buttons=btns)
-    await event.edit(f"{PE_LOCATION} <b>Manage Stock</b> (Page {page})\n📦 {cat_label(category)}\nSelect a country to edit its properties:", buttons=btns)
 
 
-async def send_manage_stock_country(event, category, h):
-    c_name = resolve_country(category, h)
-    if not c_name:
-        return await event.answer("❌ Country not found (list refresh karo).", alert=True)
-    years = cur.execute("SELECT DISTINCT account_year FROM stock WHERE category=? AND country_name=? ORDER BY account_year DESC", (category, c_name)).fetchall()
-    flag = get_flag_by_country_name(c_name)
-    btns = [
-        [Button.inline("Edit Country Name", f"adm_msedit|name|{category}|{h}"), Button.inline("Edit Flag", f"adm_msedit|flag|{category}|{h}")],
-        [Button.inline("Edit Common Price (All Years)", f"adm_msedit|cprice|{category}|{h}")],
-        [Button.inline("🔀 Move to Another Category", f"adm_msmove|{category}|{h}")]
-    ]
-    y_btns = []
-    for (y,) in years:
-        y_btns.append(Button.inline(f"{y}", f"adm_msedit|yprice|{category}|{h}|{y}"))
-
-    for i in range(0, len(y_btns), 3):
-        btns.append(y_btns[i:i+3])
-    btns.append([Button.inline("Back", f"adm_mspg|{category}|1")])
-    await event.edit(f"{flag} <b>Managing: {html.escape(c_name)}</b>\n📦 {cat_label(category)}\nSelect an option to edit:", buttons=btns)
 
 
-async def send_autoprice_catmenu(event):
-    btns = [[Button.inline(f"{icon} {label}", f"adm_apcat|{key}")] for key, icon, label in CATEGORIES]
-    btns.append([Button.inline("Back", "adm_adminmain")])
-    await event.edit(f"{PE_LIGHTNING} <b>Auto Price Setup</b>\nSelect a category:", buttons=btns)
 
 
-async def send_autoprice_page(event, category, page):
-    limit = 10
-    offset = (page - 1) * limit
-    c_list = sorted(all_country_names(category))
-    total = len(c_list)
-    countries = c_list[offset:offset+limit]
-
-    btns = []
-    for c in countries:
-        flag = get_flag_by_country_name(c)
-        btns.append([Button.inline(f"{flag} {c}", f"adm_apc|{category}|{country_hash(c)}")])
-
-    nav = []
-    if page > 1:
-        nav.append(Button.inline("Prev", f"adm_appg|{category}|{page-1}"))
-    if offset + limit < total:
-        nav.append(Button.inline("Next", f"adm_appg|{category}|{page+1}"))
-    if nav:
-        btns.append(nav)
-    btns.append([Button.inline("Add Custom Country", f"adm_ap_add_country|{category}")])
-    btns.append([Button.inline("Back", "adm_autoprice")])
-    await event.edit(f"{PE_LIGHTNING} <b>Auto Price Setup</b> (Page {page})\n📦 {cat_label(category)}\nSelect a country to set fixed prices:", buttons=btns)
 
 
-async def send_autoprice_country(event, category, h):
-    c_name = resolve_any_country(category, h)
-    if not c_name:
-        return await event.answer("❌ Country not found (list refresh karo).", alert=True)
-    flag = get_flag_by_country_name(c_name)
-    btns = [[Button.inline("Set Common Price", f"adm_apset|{category}|{h}|Common")]]
-    y_btns = []
-    for y in range(datetime.now().year, 1999, -1):
-        y_btns.append(Button.inline(f"{y}", f"adm_apset|{category}|{h}|{y}"))
-    for i in range(0, len(y_btns), 4):
-        btns.append(y_btns[i:i+4])
-    btns.append([Button.inline("Back", f"adm_appg|{category}|1")])
-    await event.edit(f"{flag} <b>Auto Price: {html.escape(c_name)}</b>\n📦 {cat_label(category)}\nSelect 'Common' for default price, or specific years:", buttons=btns)
 
 
 async def admin_actions(event):
@@ -2023,17 +1352,6 @@ async def admin_actions(event):
             chat_id = chat
             sender_id = uid
         return await admin_panel_handler(FakeEvent())
-
-    if action_data == "catmenu" and has_perm(uid, 'p_add_stock'):
-        btns = [[Button.inline(f"{icon} {label}", f"adm_catpick|{key}")] for key, icon, label in CATEGORIES]
-        btns.append([Button.inline("Back", "adm_adminmain")])
-        return await event.edit(f"📦 <b>Select category to add stock into:</b>", buttons=btns)
-
-    if action_data.startswith("catpick|") and has_perm(uid, 'p_add_stock'):
-        cat = action_data.split("|")[1]
-        btns = [[Button.inline("Add Single Acc", f"adm_addstock|{cat}"), Button.inline("Add ZIP", f"adm_addzip|{cat}")],
-                [Button.inline("Back", "adm_catmenu")]]
-        return await event.edit(f"📦 <b>Category:</b> {cat_label(cat)}\n\nChoose how to add stock:", buttons=btns)
 
     if action_data == "togglebot" and has_perm(uid, 'p_settings'):
         new_status = 'off' if is_bot_online() else 'on'
@@ -2064,8 +1382,6 @@ async def admin_actions(event):
     elif action_data == "stats" and has_perm(uid, 'p_stats'):
         u_row = cur.execute("SELECT COUNT(*) FROM users").fetchone()
         u = u_row[0] if u_row else 0
-        s_row = cur.execute("SELECT COUNT(*) FROM stock WHERE available=1").fetchone()
-        s = s_row[0] if s_row else 0
         r_row = cur.execute("SELECT value FROM settings WHERE key='upi_revenue'").fetchone()
         r = r_row[0] if r_row else "0"
         bal_row = cur.execute("SELECT SUM(balance) FROM users").fetchone()
@@ -2074,7 +1390,7 @@ async def admin_actions(event):
         total_orders = o_row[0] if o_row else 0
         total_spent = o_row[1] if o_row and o_row[1] else 0
 
-        msg = (f"{P_STATS} <b>ADVANCED STATS</b>\n\n{P_USERS} <b>Total Users:</b> {u}\n{P_PKG} <b>Accounts in Stock:</b> {s}\n"
+        msg = (f"{P_STATS} <b>ADVANCED STATS</b>\n\n{P_USERS} <b>Total Users:</b> {u}\n"
                f"{P_MONEY} <b>Total UPI Revenue:</b> {P_INR}{r}\n\n{P_CARD} <b>Overall Users Balance:</b> {P_INR}{total_bal}\n"
                f"{P_CART} <b>Total Accounts Sold:</b> {total_orders}\n{P_USDT} <b>Overall Sales Amount:</b> {P_INR}{total_spent}")
         return await event.edit(msg, buttons=[[Button.inline("Back", "adm_adminmain")]])
@@ -2105,55 +1421,6 @@ async def admin_actions(event):
         await event.answer("✅ Admin Removed", alert=True)
         return await manage_admins_menu(event)
 
-    elif action_data == "managestock" and has_perm(uid, 'p_manage_stock'):
-        return await send_managestock_catmenu(event)
-    elif action_data.startswith("mscat|") and has_perm(uid, 'p_manage_stock'):
-        return await send_manage_stock_page(event, action_data.split("|")[1], 1)
-    elif action_data.startswith("mspg|") and has_perm(uid, 'p_manage_stock'):
-        _p = action_data.split("|")
-        return await send_manage_stock_page(event, _p[1], int(_p[2]))
-    elif action_data.startswith("msc|") and has_perm(uid, 'p_manage_stock'):
-        _p = action_data.split("|")
-        return await send_manage_stock_country(event, _p[1], _p[2])
-    elif action_data.startswith("msmove|") and has_perm(uid, 'p_manage_stock'):
-        _p = action_data.split("|")
-        category, h = _p[1], _p[2]
-        c_name = resolve_country(category, h)
-        if not c_name:
-            return await event.answer("❌ Country not found (list refresh karo).", alert=True)
-        n = cur.execute("SELECT COUNT(*) FROM stock WHERE category=? AND country_name=?", (category, c_name)).fetchone()[0]
-        btns = [[Button.inline(f"{icon} {label}", f"adm_msmv2|{category}|{h}|{key}")]
-                for key, icon, label in CATEGORIES if key != category]
-        btns.append([Button.inline("Back", f"adm_msc|{category}|{h}")])
-        return await event.edit(
-            f"🔀 <b>Move: {html.escape(c_name)}</b>\n📦 From: {cat_label(category)}\n"
-            f"{P_PKG} Accounts: <b>{n}</b> (saare years)\n\nKis category me move karna hai?", buttons=btns)
-
-    elif action_data.startswith("msmv2|") and has_perm(uid, 'p_manage_stock'):
-        _p = action_data.split("|")
-        category, h, new_cat = _p[1], _p[2], _p[3]
-        if new_cat not in CATEGORY_MAP or new_cat == category:
-            return await event.answer("❌ Invalid category.", alert=True)
-        c_name = resolve_country(category, h)
-        if not c_name:
-            return await event.answer("❌ Country not found (list refresh karo).", alert=True)
-        cur.execute("UPDATE stock SET category=? WHERE country_name=? AND category=?", (new_cat, c_name, category))
-        moved = cur.rowcount
-        db.commit()
-        await event.answer(f"✅ {moved} accounts moved to {CATEGORY_MAP[new_cat][1]}", alert=True)
-        return await send_manage_stock_country(event, new_cat, h)
-
-    elif action_data == "autoprice" and has_perm(uid, 'p_manage_stock'):
-        return await send_autoprice_catmenu(event)
-    elif action_data.startswith("apcat|") and has_perm(uid, 'p_manage_stock'):
-        return await send_autoprice_page(event, action_data.split("|")[1], 1)
-    elif action_data.startswith("appg|") and has_perm(uid, 'p_manage_stock'):
-        _p = action_data.split("|")
-        return await send_autoprice_page(event, _p[1], int(_p[2]))
-    elif action_data.startswith("apc|") and has_perm(uid, 'p_manage_stock'):
-        _p = action_data.split("|")
-        return await send_autoprice_country(event, _p[1], _p[2])
-
     elif action_data == "backupusr" and has_perm(uid, 'p_settings'):
         cur.execute("SELECT * FROM users")
         with open("users_backup.csv", "w", newline="", encoding="utf-8") as f:
@@ -2173,15 +1440,8 @@ async def admin_actions(event):
             return resp
 
         try:
-            if action_data.startswith("ap_add_country") and has_perm(uid, 'p_manage_stock'):
-                code = (await get_reply(f"{P_PHONE} <b>Enter Country Calling Code (without +):</b>\n<i>Example: 91</i>")).raw_text.replace("+", "").strip()
-                flag = (await get_reply(f"{P_FLAG} <b>Enter Country Flag Emoji:</b>\n<i>Example: 🇮🇳</i>")).raw_text.strip()
-                name = (await get_reply(f"{P_GLOBE} <b>Enter Country Name:</b>\n<i>Example: India</i>")).raw_text.strip()
-
-                cur.execute("INSERT OR REPLACE INTO custom_countries (code, name, flag) VALUES (?,?,?)", (code, name, flag))
-                db.commit()
-                await conv.send_message(f"{P_YES} <b>Custom Country Added Successfully!</b>\n{flag} {html.escape(name)} (+{code})\n\n<i>It will now automatically be recognized when adding stock!</i>")
-
+            if False:
+                pass
             elif action_data == "userinfo" and has_perm(uid, 'p_stats'):
                 t_uid = int((await get_reply(f"{P_ACC} <b>Enter User ID:</b>")).raw_text)
                 u_row = cur.execute("SELECT balance, total_deposited, joined_date, banned, discount FROM users WHERE user_id=?", (t_uid,)).fetchone()
@@ -2232,58 +1492,6 @@ async def admin_actions(event):
                         pass
                 await edit_admin_menu(FakeEvent(), t_id)
 
-            elif action_data.startswith("msedit|") and has_perm(uid, 'p_manage_stock'):
-                parts = action_data.split("|")
-                action, category, h = parts[1], parts[2], parts[3]
-                c_name = resolve_country(category, h)
-                if not c_name:
-                    return await conv.send_message(f"{P_NO} Country not found. Manage Stock list dobara kholo.")
-                e_name = html.escape(c_name)
-
-                if action == "name":
-                    new_name = (await get_reply(f"{P_DOC} <b>Enter NEW Name for {e_name}:</b>")).raw_text.strip()
-                    if not new_name:
-                        return await conv.send_message(f"{P_NO} Name empty nahi ho sakta.")
-                    cur.execute("UPDATE stock SET country_name=? WHERE country_name=? AND category=?", (new_name, c_name, category))
-                    cur.execute("UPDATE auto_prices SET country=? WHERE country=? AND category=?", (new_name, c_name, category))
-                    db.commit()
-                    await conv.send_message(f"{P_YES} {cat_label(category)}: Country '{e_name}' successfully renamed to '{html.escape(new_name)}'!")
-
-                elif action == "flag":
-                    new_flag = (await get_reply(f"{P_FLAG} <b>Enter NEW Flag Emoji for {e_name}:</b>")).raw_text.strip()
-                    cur.execute("UPDATE stock SET country_icon=? WHERE country_name=? AND category=?", (new_flag, c_name, category))
-                    db.commit()
-                    await conv.send_message(f"{P_YES} Flag updated to {new_flag} for '{e_name}' ({cat_label(category)})!")
-
-                elif action == "cprice":
-                    new_p = int((await get_reply(f"{P_MONEY} <b>Enter NEW Common Price for all {e_name} accounts:</b>")).raw_text)
-                    cur.execute("UPDATE stock SET price=? WHERE country_name=? AND category=?", (new_p, c_name, category))
-                    db.commit()
-                    await conv.send_message(f"{P_YES} All existing '{e_name}' ({cat_label(category)}) accounts updated to {P_INR}{new_p}!")
-
-                elif action == "yprice":
-                    year = int(parts[4])
-                    new_p = int((await get_reply(f"{P_MONEY} <b>Enter NEW Price for {e_name} ({year}):</b>")).raw_text)
-                    cur.execute("UPDATE stock SET price=? WHERE country_name=? AND account_year=? AND category=?", (new_p, c_name, year, category))
-                    db.commit()
-                    await conv.send_message(f"{P_YES} All existing '{e_name}' ({year}, {cat_label(category)}) accounts updated to {P_INR}{new_p}!")
-
-            elif action_data.startswith("apset|") and has_perm(uid, 'p_manage_stock'):
-                parts = action_data.split("|")
-                category, h, year = parts[1], parts[2], parts[3]
-                c_name = resolve_any_country(category, h)
-                if not c_name:
-                    return await conv.send_message(f"{P_NO} Country not found. Auto Price list dobara kholo.")
-                e_name = html.escape(c_name)
-                new_p = int((await get_reply(f"{P_ASST} <b>Enter Auto-Price for {e_name} ({year}, {cat_label(category)}):</b>\n<i>(Enter 0 to remove this auto-price)</i>")).raw_text)
-                if new_p == 0:
-                    cur.execute("DELETE FROM auto_prices WHERE country=? AND year=? AND category=?", (c_name, year, category))
-                    await conv.send_message(f"{P_YES} Auto-Price for {e_name} ({year}, {cat_label(category)}) removed!")
-                else:
-                    cur.execute("INSERT OR REPLACE INTO auto_prices (category, country, year, price) VALUES (?,?,?,?)", (category, c_name, year, new_p))
-                    await conv.send_message(f"{P_YES} Auto-Price for {e_name} ({year}, {cat_label(category)}) set to {P_INR}{new_p}! Incoming accounts will use this price automatically.")
-                db.commit()
-
             elif action_data == "addpay" and has_perm(uid, 'p_settings'):
                 # Naam RAW store hota hai; display par html.escape lagta hai
                 name = (await get_reply(f"{P_CARD} <b>Enter Payment Method Name:</b>\n<i>(e.g., Binance Pay, TRX)</i>")).raw_text.strip()
@@ -2319,200 +1527,6 @@ async def admin_actions(event):
                     await conv.send_message(f"{P_YES} Deleted!")
                 except Exception:
                     await conv.send_message(f"{P_NO} Invalid ID.")
-
-            elif action_data.startswith("addzip") and has_perm(uid, 'p_add_stock'):
-                zip_parts = action_data.split("|")
-                add_category = zip_parts[1] if len(zip_parts) > 1 else "spam_free"
-                resp = await get_reply(f"{P_PKG} <b>Category:</b> {cat_label(add_category)}\n<b>Send the ZIP file containing <code>.session</code> files:</b>")
-                if not resp.file or not resp.file.name.endswith('.zip'):
-                    return await conv.send_message(f"{P_NO} Invalid file.")
-
-                await conv.send_message(f"{P_WAIT} <b>Extracting & Scanning Accounts...</b>")
-                zip_path = await bot.download_media(resp, "temp_sessions.zip")
-                extracted_dir = f"temp_extracted_{int(time.time())}"
-                os.makedirs(extracted_dir, exist_ok=True)
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    zip_ref.extractall(extracted_dir)
-
-                groups = {}
-                for root, _dirs, files in os.walk(extracted_dir):
-                    for file in files:
-                        if not file.endswith(".session"):
-                            continue
-                        sess_path = os.path.join(root, file)
-                        clean_path = sess_path[:-8]
-                        try:
-                            client = TelegramClient(clean_path, API_ID, API_HASH)
-                            await client.connect()
-                            if not await client.is_user_authorized():
-                                await client.disconnect()
-                                continue
-                            me = await client.get_me()
-                            phone = getattr(me, 'phone', None)
-                            if not phone:
-                                await client.disconnect()
-                                continue
-
-                            c_name, c_icon = get_country_info(phone)
-                            pwd = await client(GetPasswordRequest())
-                            has_2fa = pwd.has_password
-                            year = await detect_account_year(client)
-                            await client.disconnect()
-
-                            key = (c_name, year, has_2fa)
-                            if key not in groups:
-                                groups[key] = []
-                            groups[key].append({"phone": phone, "path": clean_path, "c_icon": c_icon})
-                        except Exception as e:
-                            logger.error(f"Scan error: {e}")
-
-                for key in list(groups.keys()):
-                    if key[0] == "Unknown":
-                        sample_phone = groups[key][0]["phone"]
-                        await conv.send_message(f"{P_WARN} <b>Country not recognized for +{sample_phone}!</b>")
-                        new_icon = (await get_reply(f"{P_FLAG} <b>Enter Country Flag Emoji:</b>\n<i>Example: 🇮🇳</i>")).raw_text.strip()
-                        new_name = (await get_reply(f"{P_GLOBE} <b>Enter Country Name:</b>\n<i>Example: India</i>")).raw_text.strip()
-                        new_key = (new_name, key[1], key[2])
-                        if new_key in groups:
-                            groups[new_key].extend(groups.pop(key))
-                        else:
-                            groups[new_key] = groups.pop(key)
-                        for acc in groups[new_key]:
-                            acc["c_icon"] = new_icon
-
-                success = 0
-                failed_2fa = []
-                for (c_name, year, has_2fa), accs in groups.items():
-                    c_icon = accs[0]["c_icon"]
-                    e_name = html.escape(c_name)
-                    twofa_pass = "None"
-                    raw_pwd = None
-                    if has_2fa:
-                        raw_pwd = (await get_reply(f"{P_2FA} <b>Enter 2FA Password for {len(accs)}x {e_name} accounts:</b>")).raw_text.strip()
-                        twofa_pass = raw_pwd   # RAW store; display par escape hoga
-
-                    auto_row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year=? AND category=?", (c_name, str(year), add_category)).fetchone()
-                    if not auto_row:
-                        auto_row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year='Common' AND category=?", (c_name, add_category)).fetchone()
-
-                    if auto_row:
-                        price = auto_row[0]
-                        await conv.send_message(f"⚡ <b>Auto-Price Applied:</b> {len(accs)}x {e_name} ({year}) at {P_INR}{price}.")
-                    else:
-                        existing_price = find_existing_price(c_name, add_category, year)
-                        if existing_price is not None:
-                            price = existing_price
-                            await conv.send_message(f"⚡ <b>Auto-Added:</b> {len(accs)}x {e_name} at {P_INR}{price} (Copied from same name + category).")
-                        else:
-                            price = int((await get_reply(f"📌 Found {len(accs)}x {e_name} ({year}).\n{P_MONEY} Enter Price (₹):")).raw_text)
-
-                    for acc in accs:
-                        acc_twofa = twofa_pass
-                        try:
-                            c2 = TelegramClient(acc['path'], API_ID, API_HASH)
-                            await c2.connect()
-                            ok, err = await force_2fa_2007(c2, raw_pwd)
-                            await c2.disconnect()
-                        except Exception as ex2:
-                            ok, err = False, str(ex2)[:120]
-                        if ok:
-                            acc_twofa = NEW_2FA
-                        else:
-                            failed_2fa.append(f"+{acc['phone']} ({err})")
-                        perm_base = f"sessions/{acc['phone']}"
-                        for ext in ['.session', '.session-wal', '.session-shm', '.session-journal']:
-                            if os.path.exists(acc['path'] + ext):
-                                shutil.move(acc['path'] + ext, perm_base + ext)
-                        cur.execute("INSERT OR REPLACE INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa) VALUES (?,?,?,?,?,?,?,?,?)",
-                                    (acc['phone'], perm_base + ".session", c_name, c_icon, year, add_category, price, 1, acc_twofa))
-                        success += 1
-                db.commit()
-                os.remove(zip_path)
-                shutil.rmtree(extracted_dir)
-                fail_txt = ("\n" + P_WARN + " <b>2FA 2007 nahi ho paya:</b>\n" + html.escape("\n".join(failed_2fa))) if failed_2fa else ""
-                await conv.send_message(f"{P_YES} <b>Bulk Interactive Upload Complete!</b>\n{P_ON} Added: {success}\n{P_2FA} 2FA: {NEW_2FA}{fail_txt}")
-
-            elif action_data.startswith("addstock") and has_perm(uid, 'p_add_stock'):
-                stock_parts = action_data.split("|")
-                add_category = stock_parts[1] if len(stock_parts) > 1 else "spam_free"
-                phone = (await get_reply(f"{P_PHONE} <b>Category:</b> {cat_label(add_category)}\nEnter Phone (+919999...):")).raw_text.replace(" ", "").replace("+", "")
-                sp = f"sessions/{phone}"
-                delete_session_files(sp)
-                client = TelegramClient(sp, API_ID, API_HASH)
-                year = None
-                try:
-                    await client.connect()
-                    sreq = await client.send_code_request(phone)
-
-                    twofa_pass = "None"
-                    raw_2fa = None
-                    try:
-                        otp = (await get_reply(f"{P_OTP} OTP:")).raw_text.strip()
-                        await client.sign_in(phone, otp, phone_code_hash=sreq.phone_code_hash)
-                    except SessionPasswordNeededError:
-                        raw_2fa = (await get_reply(f"{P_2FA} 2FA Pass required. Enter it now:")).raw_text.strip()
-                        twofa_pass = raw_2fa   # RAW store
-                        await client.sign_in(password=raw_2fa)
-                    except (PhoneCodeInvalidError, PhoneCodeExpiredError):
-                        await conv.send_message(f"{P_NO} <b>OTP galat ya expire ho gaya.</b> Phir se 'Add Single Acc' dabao.")
-                        return
-
-                    c_name, c_icon = get_country_info(phone)
-
-                    if c_name == "Unknown":
-                        await conv.send_message(f"{P_WARN} <b>Country not recognized for +{phone}!</b>")
-                        c_icon = (await get_reply(f"{P_FLAG} <b>Enter Country Flag Emoji:</b>\n<i>Example: 🇮🇳</i>")).raw_text.strip()
-                        c_name = (await get_reply(f"{P_GLOBE} <b>Enter Country Name:</b>\n<i>Example: India</i>")).raw_text.strip()
-
-                    auto_year = await detect_account_year(client)
-                    ok, err = await force_2fa_2007(client, raw_2fa)
-                    if ok:
-                        twofa_pass = NEW_2FA
-                        await conv.send_message(f"{P_2FA} <b>2FA password change ho kar {NEW_2FA} ho gaya.</b>")
-                    else:
-                        await conv.send_message(f"{P_WARN} <b>2FA 2007 nahi ho paya:</b> {html.escape(str(err))}")
-
-                    year = int((await get_reply(f"{P_CAL} Detected Year: <b>{auto_year}</b>\nReply with Year to confirm or change:")).raw_text)
-                except PhoneNumberInvalidError:
-                    await conv.send_message(f"{P_NO} <b>Ye phone number valid nahi hai.</b>")
-                    return
-                except PhoneNumberBannedError:
-                    await conv.send_message(f"{P_NO} <b>Ye number Telegram se banned hai.</b>")
-                    return
-                except FloodWaitError as fw:
-                    await conv.send_message(f"{P_WARN} <b>Telegram ne rate-limit laga diya.</b> {fw.seconds} seconds baad try karo.")
-                    return
-                except asyncio.TimeoutError:
-                    await conv.send_message(f"{P_WARN} <b>10 minute me reply nahi aaya, process cancel ho gaya.</b> Phir se 'Add Single Acc' dabao.")
-                    return
-                finally:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
-
-                if year is None:
-                    return
-                e_name = html.escape(c_name)
-                auto_row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year=? AND category=?", (c_name, str(year), add_category)).fetchone()
-                if not auto_row:
-                    auto_row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year='Common' AND category=?", (c_name, add_category)).fetchone()
-
-                if auto_row:
-                    price = auto_row[0]
-                    await conv.send_message(f"⚡ <b>Auto-Price Applied:</b> {P_INR}{price} for {e_name} ({year})")
-                else:
-                    existing_price = find_existing_price(c_name, add_category, year)
-                    if existing_price is not None:
-                        price = existing_price
-                        await conv.send_message(f"⚡ <b>Auto-detected Price:</b> {P_INR}{price} for {e_name}")
-                    else:
-                        price = int((await get_reply(f"{P_MONEY} Price (₹):")).raw_text)
-
-                cur.execute("INSERT OR REPLACE INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa) VALUES (?,?,?,?,?,?,?,?,?)",
-                            (phone, sp + ".session", c_name, c_icon, year, add_category, price, 1, twofa_pass))
-                db.commit()
-                await conv.send_message(f"{P_YES} Added! {P_GIFT} Category: {cat_label(add_category)}")
 
             elif action_data == "supporturl" and has_perm(uid, 'p_settings'):
                 url = (await get_reply("🔗 Enter new Support URL (must start with http:// or https://):")).raw_text
@@ -2618,46 +1632,8 @@ async def admin_actions(event):
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def to_ist(dt):
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(IST).strftime('%d %b %Y, %I:%M %p IST')
 
 
-async def render_sessions(e, phone, note=""):
-    order = active_orders.get(phone)
-    if not order:
-        return await e.answer("⚠️ No active order found or already logged out.", alert=True)
-    res = await order['client'](GetAuthorizationsRequest())
-    others = [a for a in res.authorizations if not a.current]
-
-    lines, btns = [], []
-    for n, a in enumerate(others, 1):
-        dev = html.escape(f"{a.device_model or 'Unknown'} | {a.app_name or ''} {a.platform or ''}".strip())
-        loc = html.escape(a.country or "Unknown")
-        when = to_ist(a.date_active) if a.date_active else "-"
-        lines.append(f"📱 <b>Device {n}</b>\n    {dev}\n    🌍 {loc} | 🕒 {when}")
-        short = (a.device_model or 'Unknown')[:14]
-        btns.append([Button.inline(f"❌ Logout Device {n} ({short})", f"lo_dev|{phone}|{a.hash}")])
-
-    if others:
-        body = f"{P_YES} <b>Login devices: {len(others)}</b>\n\n" + "\n\n".join(lines)
-        if len(others) > 1:
-            btns.append([Button.inline("🧹 Logout ALL Other Devices", f"lo_all|{phone}")])
-    else:
-        body = f"{P_WARN} <b>Koi dusra device login nahi hai.</b>"
-
-    msg = ((note + "\n\n") if note else "")
-    msg += (f"{P_2FA} <b>Active Sessions</b>\n{P_PHONE} <code>{phone}</code>\n\n{body}\n\n"
-            f"🤖 Bot ka apna session abhi bhi login hai.\n"
-            f"<i>Jis device ko hatana hai uska button dabao. Kaam khatam hone par Bot Session logout karo.</i>")
-    btns.append([Button.inline("🔄 Refresh", f"logout_bot|{phone}")])
-    btns.append([Button.inline("🚪 Logout Bot Session (Finish)", f"logout_cf|{phone}")])
-    btns.append([Button.inline("↩️ Cancel", f"logout_no|{phone}")])
-    try:
-        await e.edit(msg, buttons=btns)
-    except MessageNotModifiedError:
-        pass
 
 
 # ================= CORE EVENT ROUTERS =================
@@ -4577,7 +3553,7 @@ async def lzt_purchase_flow(e, uid, item_id, price_hint, country, mass=False):
         reserved = 0
         low = str(last_error).lower()
         if "balance" in low or "средств" in low or "not enough" in low:
-            note = "Server 1 is under maintenance (market wallet low). Your balance was refunded; try Server 2."
+            note = "Server 1 is under maintenance (market wallet low). Your balance was refunded; try Server 3."
             await send_admin_error("Server 1 market balance low", str(last_error))
         else:
             note = f"Reason: <code>{html.escape(str(last_error)[:300])}</code>\nYour balance was refunded."
@@ -4873,220 +3849,17 @@ async def conv_ask(conv, text, want_msg=False):
     return r if want_msg else (r.raw_text or "").strip()
 
 
-async def resolve_stock_price(conv, c_name, category, year):
-    row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year=? AND category=?", (c_name, str(year), category)).fetchone()
-    if not row:
-        row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year='Common' AND category=?", (c_name, category)).fetchone()
-    if row:
-        await conv.send_message(f"⚡ Auto-price applied: {P_INR}{row[0]}")
-        return int(row[0])
-    existing = find_existing_price(c_name, category, year)
-    if existing is not None:
-        await conv.send_message(f"⚡ Auto-detected price: {P_INR}{existing}")
-        return int(existing)
-    return int(await conv_ask(conv, f"{P_MONEY} Price (₹):"))
 
 
-async def import_session_to_stock(conv, session_obj, category):
-    """Shared pipeline for string / hex imports: validate -> detect country/year -> 2FA -> price -> stock."""
-    api_id, api_hash = get_random_api_credentials()
-    client = TelegramClient(session_obj, int(api_id), api_hash)
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            return await conv.send_message(f"{P_NO} Session is not authorized (logged out or invalid).")
-        me = await client.get_me()
-        phone = re.sub(r"\D", "", str(getattr(me, "phone", "") or ""))
-        if not phone:
-            return await conv.send_message(f"{P_NO} Could not read the phone number from this session.")
-        if cur.execute("SELECT 1 FROM stock WHERE phone=?", (phone,)).fetchone():
-            return await conv.send_message(f"{P_NO} +{phone} is already in stock.")
-        c_name, c_icon = get_country_info(phone)
-        if c_name == "Unknown":
-            c_icon = await conv_ask(conv, f"{P_FLAG} Country not recognised. Send flag emoji:")
-            c_name = await conv_ask(conv, f"{P_GLOBE} Country name:")
-        year = await detect_account_year(client)
-        pwd = await client(GetPasswordRequest())
-        twofa = "None"
-        if getattr(pwd, "has_password", False):
-            raw = await conv_ask(conv, f"{P_2FA} This account has 2FA. Send the current password:")
-            twofa = raw
-            ok, err = await force_2fa_2007(client, raw)
-            if ok:
-                twofa = NEW_2FA
-                await conv.send_message(f"{P_2FA} 2FA changed to {NEW_2FA}.")
-            else:
-                await conv.send_message(f"{P_WARN} Could not change 2FA ({html.escape(str(err))}); storing the old password.")
-        year = int(await conv_ask(conv, f"{P_CAL} Detected year: <b>{year}</b>. Reply with the year to confirm/change:"))
-        price = await resolve_stock_price(conv, c_name, category, year)
-        persist_string_session(client.session, phone)
-        cur.execute("INSERT OR REPLACE INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (phone, f"sessions/{phone}.session", c_name, c_icon, year, category, price, 1, twofa))
-        db.commit()
-        await conv.send_message(f"{P_YES} <b>Added!</b> +{phone} | {c_icon} {c_name} | {year} | {P_INR}{price} | {cat_label(category)}")
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
 
 
-async def admin_add_session_file(e, uid):
-    """Admin sends a .session file in chat -> validate and add to Server 2 stock (category Spam Free)."""
-    os.makedirs("sessions", exist_ok=True)
-    tmp = await bot.download_media(e.message, f"upload_{uid}_{int(time.time())}_{random.randint(1000, 9999)}.session")
-    if not tmp:
-        return await e.reply(f"{P_NO} Could not download the file.")
-    base = tmp[:-8] if tmp.endswith(".session") else tmp
-    client = None
-    try:
-        api_id, api_hash = get_random_api_credentials()
-        client = TelegramClient(base, int(api_id), api_hash)
-        await client.connect()
-        if not await client.is_user_authorized():
-            return await e.reply(f"{P_NO} Session is not authorized, not added.")
-        me = await client.get_me()
-        phone = re.sub(r"\D", "", str(getattr(me, "phone", "") or ""))
-        if not phone:
-            return await e.reply(f"{P_NO} Could not detect the phone number.")
-        if cur.execute("SELECT 1 FROM stock WHERE phone=?", (phone,)).fetchone():
-            return await e.reply(f"{P_NO} +{phone} is already in stock.")
-        c_name, c_icon = get_country_info(phone)
-        year = await detect_account_year(client)
-        pwd = await client(GetPasswordRequest())
-        twofa = "Unknown" if getattr(pwd, "has_password", False) else "None"
-        row = cur.execute("SELECT price FROM auto_prices WHERE country=? AND year=? AND category='spam_free'", (c_name, str(year))).fetchone() \
-            or cur.execute("SELECT price FROM auto_prices WHERE country=? AND year='Common' AND category='spam_free'", (c_name,)).fetchone()
-        price = int(row[0]) if row else (find_existing_price(c_name, "spam_free", year) or 0)
-        if price <= 0:
-            return await e.reply(f"{P_WARN} No auto/existing price for {c_name} {year}. Set an auto price first or use Add Single Acc.")
-        await client.disconnect()
-        client = None
-        perm = f"sessions/{phone}"
-        for ext in (".session", ".session-wal", ".session-shm", ".session-journal"):
-            if os.path.exists(base + ext):
-                shutil.move(base + ext, perm + ext)
-        cur.execute("INSERT OR REPLACE INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (phone, perm + ".session", c_name, c_icon, year, "spam_free", price, 1, twofa))
-        db.commit()
-        await e.reply(f"{P_YES} <b>Session added!</b>\n+{phone} | {c_icon} {c_name} | {year} | {P_INR}{price}\n<i>Use Manage Stock to move it to another category.</i>")
-    except Exception as ex:
-        await send_admin_error("Session file upload failed", str(ex))
-        await e.reply(f"{P_NO} Session check failed; file not added.")
-    finally:
-        try:
-            if client:
-                await client.disconnect()
-        except Exception:
-            pass
-        delete_session_files(base)
 
 
 # ---------------- MANUAL DELIVERY STOCK (WhatsApp / All App Acc) ----------------
-def new_item_key(prefix="APP"):
-    return f"{prefix}{int(time.time() * 1000)}{random.randint(100, 999)}"
 
 
-async def admin_add_manual_items(conv, category, bulk):
-    wa = category == "whatsapp"
-    if not bulk:
-        if wa:
-            ident = re.sub(r"\D", "", await conv_ask(conv, f"{P_PHONE} WhatsApp number (with country code):"))
-            c_name, c_icon = get_country_info(ident)
-            if c_name == "Unknown":
-                c_icon = await conv_ask(conv, f"{P_FLAG} Flag emoji:")
-                c_name = await conv_ask(conv, f"{P_GLOBE} Country name:")
-        else:
-            c_name = await conv_ask(conv, "📱 App / service name (e.g. Instagram):")
-            c_icon = await conv_ask(conv, "🎨 Icon emoji for this app:")
-            ident = await conv_ask(conv, "🆔 Unique ID/username/email (send <code>-</code> to auto-generate):")
-            if ident == "-":
-                ident = new_item_key()
-        year = int(await conv_ask(conv, f"{P_CAL} Account year (e.g. 2023):"))
-        details = await conv_ask(conv, "🔐 Delivery details the buyer will receive (login, password, notes):")
-        price = await resolve_stock_price(conv, c_name, category, year)
-        if cur.execute("SELECT 1 FROM stock WHERE phone=?", (ident,)).fetchone():
-            return await conv.send_message(f"{P_NO} This ID is already in stock.")
-        cur.execute("INSERT INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa, app_name, delivery_data) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (ident, "", c_name, c_icon, year, category, price, 1, "None", "" if wa else c_name, details))
-        db.commit()
-        return await conv.send_message(f"{P_YES} Added to {cat_label(category)}: {c_icon} {c_name} | {year} | {P_INR}{price}")
-
-    # bulk: shared settings once, then one account per line "identifier | details"
-    if not wa:
-        c_name = await conv_ask(conv, "📱 App / service name for ALL lines:")
-        c_icon = await conv_ask(conv, "🎨 Icon emoji:")
-    year = int(await conv_ask(conv, f"{P_CAL} Year for ALL lines:"))
-    price = int(await conv_ask(conv, f"{P_MONEY} Price (₹) for ALL lines:"))
-    r = await conv_ask(conv, "📄 Send lines as <code>identifier | details</code> (one account per line) — as a message or a .txt file.\nFor All App Acc, identifier can be <code>-</code> to auto-generate.", want_msg=True)
-    if r.file:
-        raw = (await r.download_media(bytes)).decode("utf-8", "ignore")
-    else:
-        raw = r.raw_text or ""
-    added = skipped = 0
-    for line in raw.splitlines():
-        if "|" not in line:
-            continue
-        ident, details = [x.strip() for x in line.split("|", 1)]
-        if wa:
-            ident = re.sub(r"\D", "", ident)
-            if len(ident) < 7:
-                skipped += 1
-                continue
-            cn, ci = get_country_info(ident)
-            if cn == "Unknown":
-                skipped += 1
-                continue
-        else:
-            cn, ci = c_name, c_icon
-            if ident in ("-", ""):
-                ident = new_item_key()
-        if cur.execute("SELECT 1 FROM stock WHERE phone=?", (ident,)).fetchone():
-            skipped += 1
-            continue
-        cur.execute("INSERT INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa, app_name, delivery_data) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (ident, "", cn, ci, year, category, price, 1, "None", "" if wa else cn, details))
-        added += 1
-    db.commit()
-    await conv.send_message(f"{P_YES} Bulk add done: {added} added, {skipped} skipped (duplicates / bad lines / unknown country).")
 
 
-async def process_manual_purchase(event, category, h, year_str, price_str):
-    """Instant text delivery for WhatsApp / All App Acc stock (no Telegram session involved)."""
-    country = resolve_country(category, h)
-    if not country:
-        return await event.answer("❌ Stock changed, please go back and reselect.", alert=True)
-    uid, base = event.sender_id, int(price_str)
-    final = user_final_price(uid, base)
-    async with get_user_lock(uid):
-        row = cur.execute("SELECT phone, country_icon, account_year, delivery_data FROM stock WHERE available=1 AND category=? AND country_name=? AND account_year=? AND price=? LIMIT 1",
-                          (category, country, year_str, base)).fetchone()
-        if not row:
-            return await event.answer("❌ Sold out! Another user just bought this.", alert=True)
-        ident, icon, year, details = row
-        cur.execute("UPDATE stock SET available=0 WHERE phone=? AND available=1", (ident,))
-        if cur.rowcount == 0:
-            db.commit()
-            return await event.answer("❌ Sold out! Another user just bought this.", alert=True)
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (final, uid, final))
-        if cur.rowcount == 0:
-            cur.execute("UPDATE stock SET available=1 WHERE phone=?", (ident,))
-            db.commit()
-            return await event.answer(f"❌ Insufficient Balance! Need ₹{final}", alert=True)
-        label = "WhatsApp" if category == "whatsapp" else "All App Acc"
-        cur.execute("INSERT INTO orders (user_id, country, year, price, phone, otp, server) VALUES (?,?,?,?,?,?,?)",
-                    (uid, country, year, final, ident, None, label))
-        db.commit()
-    msg = (f"{P_YES} <b>{label} Purchased!</b>\n\n"
-           f"{icon} <b>{'Country' if category == 'whatsapp' else 'App'}:</b> {html.escape(country)}\n"
-           f"🆔 <b>ID:</b> <code>{html.escape(str(ident))}</code>\n{P_CAL} <b>Year:</b> {year}\n\n"
-           f"🔐 <b>Delivery details:</b>\n<code>{html.escape(details or 'Contact support for details.')}</code>\n\n"
-           f"<i>Order saved in 📜 Order History. Contact support if anything is wrong.</i>")
-    await event.edit(msg, buttons=[[Button.inline("📜 Order History", "page_purchases_1")]])
-    try:
-        await log_primary_purchase(uid, country, final, final, year, 1)
-    except Exception as ex:
-        logger.warning("manual purchase log failed: %s", ex)
 
 
 # ---------------- NUMBER CHANGE ----------------
@@ -5123,16 +3896,7 @@ async def nc_refund(uid, req_id, status):
 
 
 async def nc_cleanup(uid):
-    st = nc_state.pop(uid, None)
-    if not st:
-        return
-    if st.get("own_client") and st.get("client"):
-        try:
-            await st["client"].disconnect()
-        except Exception:
-            pass
-    if st.get("req_id") and st.get("step") in ("code",):
-        await nc_refund(uid, st["req_id"], "cancelled")
+    nc_state.pop(uid, None)
 
 
 async def show_number_change_menu(e, uid):
@@ -5166,21 +3930,8 @@ async def phase4_callbacks(e, uid, data):
         if bal < nc_fee():
             await safe_answer_cb(e, f"❌ Insufficient balance. Fee is {P_INR}{nc_fee()}.", alert=True)
             return True
-        rows = cur.execute("SELECT DISTINCT phone FROM orders WHERE user_id=? AND (server IS NULL OR server='Server 2') ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
-        live = [r[0] for r in rows if os.path.exists(f"sessions/{r[0]}.session")]
-        btns = [[p_btn(f"📞 +{ph}", f"nc_pick|{ph}")] for ph in live]
-        btns.append([p_btn("🧑‍💼 Another account (admin handles)", "nc_manual")])
-        btns.append([p_btn("Back", "nc_menu")])
-        await safe_show_message(e, "Choose the account whose number you want to change:", buttons=btns)
-        return True
-    if data.startswith("nc_pick|"):
-        phone = data.split("|")[1]
-        if not cur.execute("SELECT 1 FROM orders WHERE user_id=? AND phone=?", (uid, phone)).fetchone() or not os.path.exists(f"sessions/{phone}.session"):
-            await safe_answer_cb(e, "❌ This account is not available for automatic change.", alert=True)
-            return True
-        nc_state[uid] = {"step": "new", "old": phone}
-        await safe_show_message(e, f"📞 Account: <code>+{phone}</code>\n\nSend the <b>NEW</b> phone number (digits with country code). "
-                                   "You must be able to receive an SMS/call on it.", buttons=[[p_btn("❌ Cancel", "cancel_action")]])
+        nc_state[uid] = {"step": "m_old"}
+        await safe_show_message(e, "Send the <b>CURRENT</b> number of the account (digits with country code):", buttons=[[p_btn("❌ Cancel", "cancel_action")]])
         return True
     if data == "nc_manual":
         nc_state[uid] = {"step": "m_old"}
@@ -5219,7 +3970,7 @@ async def handle_phase4_text(e, uid, text):
     if not st:
         return False
     step = st["step"]
-    if step in ("m_old", "new", "m_new"):
+    if step in ("m_old", "m_new"):
         num = re.sub(r"\D", "", text)
         if not 7 <= len(num) <= 15:
             await e.reply(f"{P_NO} Invalid number. Send 7–15 digits with country code.")
@@ -5240,10 +3991,10 @@ async def handle_phase4_text(e, uid, text):
                 await e.reply(f"{P_NO} Insufficient balance. Fee is {P_INR}{fee}.")
                 return True
             cur.execute("INSERT INTO number_change_requests (user_id, old_phone, new_phone, fee, status) VALUES (?,?,?,?,?)",
-                        (uid, st["old"], num, fee, "pending" if step == "m_new" else "processing"))
+                        (uid, st["old"], num, fee, "pending"))
             req_id = cur.lastrowid
             db.commit()
-        if step == "m_new":  # admin-handled
+        if True:  # admin-handled request
             nc_state.pop(uid, None)
             await e.reply(f"{P_YES} Request #{req_id} submitted. Fee {P_INR}{fee} is held; you'll be notified.")
             adm = f"🔁 <b>NUMBER CHANGE REQUEST #{req_id}</b>\n\n👤 User: <code>{uid}</code>\n📞 {st['old']} → {num}\n💰 Fee held: {P_INR}{fee}"
@@ -5255,88 +4006,11 @@ async def handle_phase4_text(e, uid, text):
                     except Exception as ex:
                         logger.warning("nc notify %s failed: %s", ch, ex)
             return True
-        # automatic path
-        old = st["old"]
-        own = False
-        try:
-            client = (active_orders.get(old) or {}).get("client")
-            if not client or not client.is_connected():
-                client = TelegramClient(f"sessions/{old}", API_ID, API_HASH)
-                await client.connect()
-                own = True
-            if not await client.is_user_authorized():
-                raise RuntimeError("session no longer authorized")
-            sent = await client(SendChangePhoneCodeRequest(phone_number=num, settings=CodeSettings()))
-        except Exception as ex:
-            await nc_refund(uid, req_id, "failed")
-            nc_state.pop(uid, None)
-            try:
-                if own:
-                    await client.disconnect()
-            except Exception:
-                pass
-            await e.reply(f"{P_NO} Could not request the code: {html.escape(str(ex)[:150])}\nYour fee was refunded.")
-            return True
-        st.update(step="code", new=num, req_id=req_id, client=client, own_client=own, hash=sent.phone_code_hash, tries=0)
-        await e.reply(f"📩 A code was sent to <b>+{num}</b>. Send it here (you can type it with spaces):",
-                      buttons=[[Button.inline("❌ Cancel (refund)", "cancel_action")]])
-        return True
-    if step == "code":
-        code = re.sub(r"\D", "", text)
-        try:
-            await st["client"](ChangePhoneRequest(phone_number=st["new"], phone_code_hash=st["hash"], phone_code=code))
-        except (PhoneCodeInvalidError, PhoneCodeExpiredError):
-            st["tries"] += 1
-            if st["tries"] < 3:
-                await e.reply(f"{P_NO} Wrong/expired code. Try again ({3 - st['tries']} left).")
-                return True
-            await nc_refund(uid, st["req_id"], "failed")
-            await nc_cleanup_client(st)
-            nc_state.pop(uid, None)
-            await e.reply(f"{P_NO} Too many wrong codes. Request cancelled and fee refunded.")
-            return True
-        except Exception as ex:
-            await nc_refund(uid, st["req_id"], "failed")
-            await nc_cleanup_client(st)
-            nc_state.pop(uid, None)
-            await e.reply(f"{P_NO} Number change failed: {html.escape(str(ex)[:150])}\nFee refunded.")
-            return True
-        cur.execute("UPDATE number_change_requests SET status='done' WHERE id=?", (st["req_id"],))
-        cur.execute("UPDATE orders SET phone=? WHERE user_id=? AND phone=?", (st["new"], uid, st["old"]))
-        db.commit()
-        await nc_cleanup_client(st)
-        nc_state.pop(uid, None)
-        await e.reply(f"{P_YES} <b>Number changed!</b>\n+{st['old']} → <b>+{st['new']}</b>\nLog in with the new number from now on.")
-        await nc_log(f"🔁 <b>Number change #{st['req_id']} DONE</b> (auto) user <code>{uid}</code> {st['old']} → {st['new']}")
-        return True
     return False
-
-
-async def nc_cleanup_client(st):
-    if st.get("own_client") and st.get("client"):
-        try:
-            await st["client"].disconnect()
-        except Exception:
-            pass
 
 
 # ---------------- ADMIN ----------------
 async def phase4_admin(event, action_data, uid, chat):
-    if action_data.startswith("catpick|") and has_perm(uid, "p_add_stock"):
-        cat = action_data.split("|")[1]
-        if cat in MANUAL_DELIVERY_CATS:
-            btns = [[Button.inline("➕ Add Item", f"adm_addmanual|{cat}"), Button.inline("📄 Bulk Add", f"adm_bulkmanual|{cat}")],
-                    [Button.inline("Back", "adm_catmenu")]]
-            txt = f"📦 <b>Category:</b> {cat_label(cat)}\n\nThis category is delivered as text (no Telegram session). Choose how to add stock:"
-        else:
-            btns = [[Button.inline("Add Single Acc", f"adm_addstock|{cat}"), Button.inline("Add ZIP", f"adm_addzip|{cat}")],
-                    [Button.inline("🔑 Session String", f"adm_addstring|{cat}"), Button.inline("🧬 Hex Auth Key", f"adm_addhex|{cat}")],
-                    [Button.inline("Back", "adm_catmenu")]]
-            txt = (f"📦 <b>Category:</b> {cat_label(cat)}\n\nChoose how to add stock:\n"
-                   "<i>Tip: you can also just send a .session file in this chat.</i>")
-        await event.edit(txt, buttons=btns)
-        return True
-
     if action_data == "ncmenu" and has_perm(uid, "p_settings"):
         pend = cur.execute("SELECT COUNT(*) FROM number_change_requests WHERE status='pending'").fetchone()[0]
         btns = [[Button.inline(f"Number Change: {'🟢 ON' if nc_enabled() else '🔴 OFF'}", "adm_nc_toggle")],
@@ -5359,39 +4033,12 @@ async def phase4_admin(event, action_data, uid, chat):
         await event.answer()
         return True
 
-    flows = {"addmanual", "bulkmanual", "addstring", "addhex", "nc_fee"}
-    base, _, arg = action_data.partition("|")
-    if base in flows and has_perm(uid, "p_add_stock" if base != "nc_fee" else "p_settings"):
-        async with bot.conversation(chat, timeout=600) as conv:
-            try:
-                if base == "nc_fee":
-                    fee = int(await conv_ask(conv, "💰 New Number Change fee (₹):"))
-                    cur.execute("INSERT OR REPLACE INTO settings (key,value) VALUES ('nc_fee',?)", (str(fee),))
-                    db.commit()
-                    await conv.send_message(f"{P_YES} Fee set to {P_INR}{fee}.")
-                elif base in ("addmanual", "bulkmanual"):
-                    await admin_add_manual_items(conv, arg, base == "bulkmanual")
-                elif base == "addstring":
-                    r = await conv_ask(conv, "🔑 Send the Telethon <b>StringSession</b> string:", want_msg=True)
-                    try:
-                        await r.delete()  # don't leave the secret in chat
-                    except Exception:
-                        pass
-                    await import_session_to_stock(conv, StringSession((r.raw_text or "").strip()), arg)
-                elif base == "addhex":
-                    r = await conv_ask(conv, "🧬 Send the 512-character hex <b>auth key</b>:", want_msg=True)
-                    try:
-                        await r.delete()
-                    except Exception:
-                        pass
-                    dc = int(await conv_ask(conv, "🛰 DC id (1-5):"))
-                    await import_session_to_stock(conv, hex_to_string_session((r.raw_text or "").strip(), dc), arg)
-            except ConvCancelled:
-                await conv.send_message(f"{P_NO} Cancelled.")
-            except (ValueError, TypeError) as ex:
-                await conv.send_message(f"{P_NO} Invalid input: {html.escape(str(ex)[:100])}")
-            except asyncio.TimeoutError:
-                await conv.send_message(f"{P_WARN} Timed out. Start again.")
+    if action_data == "nc_fee" and has_perm(uid, "p_settings"):
+        async def f(conv):
+            fee = int(await conv_ask(conv, "💰 New Number Change fee (₹):"))
+            set_setting("nc_fee", fee)
+            await conv.send_message(f"{P_YES} Fee set to {P_INR}{fee}.")
+        await admin_flow(chat, f)
         return True
     return False
 
@@ -5981,14 +4628,12 @@ async def handle_live_command(e):
         return
     q1 = lambda sql: (cur.execute(sql).fetchone() or [0])[0] or 0
     total_users, banned = q1("SELECT COUNT(*) FROM users"), q1("SELECT COUNT(*) FROM users WHERE banned=1")
-    stock = q1("SELECT COUNT(*) FROM stock WHERE available=1")
     sold_cnt, sold_amt = cur.execute("SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders").fetchone()
     bal, sbal, dep = cur.execute("SELECT COALESCE(SUM(balance),0), COALESCE(SUM(sales_balance),0), COALESCE(SUM(total_deposited),0) FROM users").fetchone()
     upi_rev = (cur.execute("SELECT value FROM settings WHERE key='upi_revenue'").fetchone() or ["0"])[0]
     pend_wd = q1("SELECT COUNT(*) FROM withdrawals WHERE status='pending'")
     promos = q1("SELECT COUNT(*) FROM promo_codes WHERE used_count < max_uses")
     holds = q1("SELECT COUNT(*) FROM sell_submissions WHERE status='holding'")
-    vn_wait = q1("SELECT COUNT(*) FROM virtual_orders WHERE status='waiting'")
     apis = q1("SELECT COUNT(*) FROM api_credentials")
     s1 = "ON 🟢" if is_server1_online() else "OFF 🔴"
     lzt_line = "no token"
@@ -5999,9 +4644,9 @@ async def handle_live_command(e):
         except Exception:
             lzt_line = "unreachable 🔴"
     msg = (f"🟢 <b>360° LIVE SYSTEM DIAGNOSTICS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-           f"👥 Users: <b>{total_users}</b> ({banned} banned)\n📦 Server 2 stock: <b>{stock}</b>\n⚡ Active order sessions: <b>{len(active_orders)}</b>\n"
+           f"👥 Users: <b>{total_users}</b> ({banned} banned)\n"
            f"⏳ Sell holds: <b>{holds}</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-           f"🦁 Server 3: {'ON 🟢' if is_server3_online() else 'OFF 🔴'} · 📲 Virtual: {'key set' if tempora_key() else 'no key'} · Waiting: <b>{vn_wait}</b>\n"
+           f"🦁 Server 3: {'ON 🟢' if is_server3_online() else 'OFF 🔴'}\n"
            f"🌐 Server 1: {s1} · Market balance: <b>{lzt_line}</b>\n🔑 API pool: <b>{apis}</b> (+ .env primary)\n━━━━━━━━━━━━━━━━━━━━\n"
            f"💳 Users balance: <b>{P_INR}{bal}</b>\n🤝 Sales balance: <b>{P_INR}{sbal}</b>\n📥 Total deposited: <b>{P_INR}{dep}</b>\n💰 UPI revenue: <b>{P_INR}{upi_rev}</b>\n"
            f"💳 Pending withdrawals: <b>{pend_wd}</b>\n🛒 Sold: <b>{sold_cnt}</b> ({P_INR}{sold_amt})\n━━━━━━━━━━━━━━━━━━━━\n"
@@ -6086,7 +4731,73 @@ async def handle_restore_file(e, uid):
 
 
 # ---------------- CALLBACKS ----------------
+# ---------------- 360 LOOKUP ACTION BUTTONS ----------------
+async def lka_handler(e, uid, data):
+    """Buttons under the /lookup report: ban, balance, message, orders, deposits, referrals, refresh."""
+    if not is_admin(uid):
+        await safe_answer_cb(e, "Admins only.", alert=True)
+        return True
+    parts = data.split("|")
+    act = parts[0]
+    if act == "lka_ban":
+        t = int(parts[1])
+        row = cur.execute("SELECT banned FROM users WHERE user_id=?", (t,)).fetchone()
+        if not row:
+            await safe_answer_cb(e, "User not found.", alert=True)
+            return True
+        nb = 0 if row[0] else 1
+        cur.execute("UPDATE users SET banned=? WHERE user_id=?", (nb, t))
+        db.commit()
+        await safe_answer_cb(e, "🚫 User banned." if nb else "✅ User unbanned.", alert=True)
+        await perform_360_user_lookup(e, uid, str(t))
+        return True
+    if act == "lka_ref":
+        await perform_360_user_lookup(e, uid, parts[1])
+        return True
+    if act in ("lka_bal", "lka_msg"):
+        async def f(conv):
+            if act == "lka_msg":
+                t = int(parts[1])
+                txt = await conv_ask(conv, f"💬 Message to send to <code>{t}</code> (HTML ok):")
+                await bot.send_message(t, txt)
+                await conv.send_message(f"{P_YES} Sent.")
+                return
+            mode, t = parts[1], int(parts[2])
+            amt = int(await conv_ask(conv, f"💰 Amount (₹) to {'add to' if mode == 'add' else 'deduct from'} <code>{t}</code>:"))
+            if amt <= 0:
+                raise ValueError("amount must be > 0")
+            async with get_user_lock(t):
+                if mode == "add":
+                    cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amt, t))
+                else:
+                    cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (amt, t, amt))
+                ok = cur.rowcount
+                db.commit()
+            await conv.send_message(f"{P_YES} Balance updated." if ok else f"{P_NO} User not found or balance too low.")
+        await admin_flow(e.chat_id, f)
+        return True
+    if act in ("lka_ords", "lka_deps", "lka_refs"):
+        t, page = int(parts[1]), max(1, int(parts[2]))
+        per = 8
+        if act == "lka_ords":
+            rows = cur.execute("SELECT country, price, phone, server FROM orders WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?", (t, per + 1, (page - 1) * per)).fetchall()
+            lines = [f"📦 {html.escape(str(c))} · {P_INR}{p} · {html.escape(str(ph))} · {sv or '-'}" for c, p, ph, sv in rows[:per]]
+        elif act == "lka_deps":
+            rows = cur.execute("SELECT amount, status FROM deposits WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?", (t, per + 1, (page - 1) * per)).fetchall()
+            lines = [f"💳 {P_INR}{a} · {st}" for a, st in rows[:per]]
+        else:
+            rows = cur.execute("SELECT user_id FROM users WHERE referred_by=? ORDER BY rowid DESC LIMIT ? OFFSET ?", (t, per + 1, (page - 1) * per)).fetchall()
+            lines = [f"👥 <code>{r[0]}</code>" for r in rows[:per]]
+        nav = ([Button.inline("⬅️ Prev", f"{act}|{t}|{page - 1}")] if page > 1 else []) + ([Button.inline("Next ➡️", f"{act}|{t}|{page + 1}")] if len(rows) > per else [])
+        btns = ([nav] if nav else []) + [[Button.inline("🔄 Back to profile", f"lka_ref|{t}")]]
+        await safe_show_message(e, f"<b>{ {'lka_ords': 'Orders', 'lka_deps': 'Recharges', 'lka_refs': 'Referrals'}[act] } of {t}</b> (page {page})\n\n" + ("\n".join(lines) or "Nothing yet."), buttons=btns)
+        return True
+    return False
+
+
 async def phase5_callbacks(e, uid, data):
+    if data.startswith("lka_"):
+        return await lka_handler(e, uid, data)
     if data == "cancel_action":
         lookup_search_state.pop(uid, None)
         logout_search_state.pop(uid, None)
@@ -6094,7 +4805,6 @@ async def phase5_callbacks(e, uid, data):
         return False
     if data == "cancel_action":
         srv_search_state.pop(uid, None)
-        vn_search_state.pop(uid, None)
     if data in ("dep_upi", "depm_cw"):
         key = "upi_status" if data == "dep_upi" else "cwallet_status"
         if not is_method_on(key):
@@ -6124,6 +4834,12 @@ async def handle_phase5_text(e, uid, text):
 
 # ---------------- ADMIN: TOOLS ----------------
 async def phase5_admin(event, action_data, uid, chat):
+    if action_data == "lookup" and is_admin(uid):
+        lookup_search_state[uid] = True
+        await event.answer("Send a User ID, @username, phone, order ID or UTR.", alert=True)
+        return True
+    if action_data == "setlzttoken":
+        return await phase3_admin(event, "lzt_token", uid, chat)
     if action_data == "tools" and has_perm(uid, "p_settings"):
         btns = [[Button.inline("⚠️ Bulk Warn", "adm_bulkwarn")],
                 [Button.inline("🔑 API Credentials", "adm_apimenu"), Button.inline("🗄 Backup / Restore", "adm_bkmenu")],
@@ -6251,7 +4967,7 @@ async def phase5_admin(event, action_data, uid, chat):
 
 
 # ======================================================================
-# PHASE 6: SERVER 3 (TG-LION) + TEMPORASMS VIRTUAL NUMBERS (WhatsApp / All App Acc / Number Change)
+# PHASE 6: SERVER 3 (TG-LION) + SCREENSHOT-STYLE BUY MENUS + SEARCH ALL SERVERS + PROFILE
 #          + SCREENSHOT-STYLE BUY MENUS, SEARCH ALL SERVERS, PROFILE SCREEN
 # ======================================================================
 import math
@@ -6259,18 +4975,8 @@ import math
 TGLION_BASE_URL = os.getenv("TGLION_BASE_URL", "https://tg-lion.net").rstrip("/")
 TGLION_API_KEY = os.getenv("TGLION_API_KEY", "").strip()
 TGLION_USER_ID = os.getenv("TGLION_USER_ID", "").strip()
-TEMPORA_BASE_URL = os.getenv("TEMPORA_BASE_URL", "https://api.temporasms.com/stubs/handler_api.php").strip()
-TEMPORA_API_KEY = os.getenv("TEMPORA_API_KEY", "").strip()
-TEMPORA_PRICE_CURRENCY = os.getenv("TEMPORA_PRICE_CURRENCY", "RUB").strip().upper()   # currency the API reports prices/balance in: USD | INR | RUB
-VN_TIMEOUT_SECONDS = int(os.getenv("VN_TIMEOUT_SECONDS", "900") or 900)
-VN_POLL_SECONDS = 6
-
 srv_search_state = {}      # uid -> True while waiting for a "Search All Servers" query
-vn_search_state = {}       # uid -> kind while waiting for a service-name search
-vn_tasks = {}              # order id -> poller task
-nc_virtual_ctx = {}        # order id -> live Telegram client + code hash for a virtual-number change
 _t3_cache = {"at": 0.0, "data": {}}
-_vn_cache = {}             # key -> (time, value)
 
 
 def get_setting(key, default=""):
@@ -6447,434 +5153,59 @@ async def t3_get_code(e, uid, digits):
         pass
 
 
-# ====================== TEMPORASMS (sms-activate style handler_api.php) ======================
-def tempora_key():
-    return TEMPORA_API_KEY or get_setting("tempora_key")
 
 
-def vn_enabled(kind):
-    return bool(tempora_key()) and get_setting(f"vn_{kind}_status", "on") == "on"
 
 
-async def tempora_call(action, **params):
-    """Returns the raw response text ('' on network failure)."""
-    key = tempora_key()
-    if not key:
-        return "NO_KEY"
-    q = {"api_key": key, "action": action}
-    q.update({k: v for k, v in params.items() if v not in (None, "")})
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as s:
-            async with s.get(TEMPORA_BASE_URL, params=q) as r:
-                return (await r.text()).strip()
-    except Exception as ex:
-        logger.warning("tempora %s failed: %s", action, ex)
-        return ""
 
 
-async def tempora_json(action, **params):
-    txt = await tempora_call(action, **params)
-    try:
-        return json.loads(txt)
-    except ValueError:
-        return None
 
 
-def _unwrap(obj):
-    if isinstance(obj, dict):
-        for k in ("countries", "services", "data", "result", "prices"):
-            if k in obj and isinstance(obj[k], (dict, list)):
-                return obj[k]
-    return obj
 
 
-def _norm_pairs(obj, name_keys):
-    """Normalise {id: name} / {id: {name..}} / [{id, name}] into {id: name}."""
-    obj = _unwrap(obj)
-    out = {}
-    items = obj.items() if isinstance(obj, dict) else enumerate(obj or [])
-    for k, v in items:
-        if isinstance(v, str):
-            out[str(k)] = v
-        elif isinstance(v, dict):
-            code = v.get("id", v.get("code", k))
-            name = next((v[n] for n in name_keys if v.get(n)), str(code))
-            out[str(code)] = str(name)
-        elif isinstance(v, (int, float)):
-            out[str(k)] = str(k)
-    return out
 
 
-async def _cached(key, ttl, coro_fn):
-    hit = _vn_cache.get(key)
-    if hit and time.time() - hit[0] < ttl:
-        return hit[1]
-    val = await coro_fn()
-    if val:
-        _vn_cache[key] = (time.time(), val)
-    return val or (hit[1] if hit else val)
 
 
-async def tempora_countries():
-    async def load():
-        return _norm_pairs(await tempora_json("getCountries"), ("eng", "name", "title", "country", "rus"))
-    return await _cached("countries", 3600, load)
 
 
-async def tempora_services():
-    async def load():
-        return _norm_pairs(await tempora_json("getServices"), ("name", "title", "eng", "service"))
-    return await _cached("services", 3600, load)
 
 
-def find_cost_count(node, service=None):
-    """Return (min_cost, total_count) from nested price trees like {'wa': {'cost': 1.2, 'count': 5}}."""
-    best, total = None, 0
-
-    def walk(n):
-        nonlocal best, total
-        if isinstance(n, dict):
-            cost = n.get("cost", n.get("price"))
-            if _isnum(cost) and not isinstance(cost, bool):
-                cnt = n.get("count", n.get("qty", n.get("physicalCount", n.get("stock", 0))))
-                c = float(cost)
-                if best is None or c < best:
-                    best = c
-                total += int(_num(cnt, 0))
-                return
-            if service and service in n:
-                return walk(n[service])
-            if n and all(_isnum(k) for k in n) and all(isinstance(v, (int, float, str)) and _isnum(v) for v in n.values()):
-                for k, v in n.items():  # {price: count}
-                    c = float(k)
-                    if best is None or c < best:
-                        best = c
-                    total += int(_num(v, 0))
-                return
-            for v in n.values():
-                walk(v)
-        elif isinstance(n, list):
-            for v in n:
-                walk(v)
-    walk(node)
-    return (best, total) if best is not None else None
 
 
-async def tempora_country_prices(service):
-    """{country_id: (cost, count)} for one service."""
-    async def load():
-        for action in ("getPrices", "getPricesV3", "getPricesV2"):
-            obj = await tempora_json(action, service=service) if action != "getPrices" else await tempora_json(action)
-            obj = _unwrap(obj)
-            out = {}
-            items = obj.items() if isinstance(obj, dict) else enumerate(obj or [])
-            for cid, v in items:
-                r = find_cost_count(v, service)
-                if r:
-                    out[str(cid)] = r
-            if out:
-                return out
-        return {}
-    return await _cached(f"prices:{service}", 120, load)
 
 
-def vn_kind_label(kind):
-    return {"wa": "WhatsApp", "app": "App Account", "nc": "Number Change"}.get(kind, kind)
 
 
-def vn_service_for(kind):
-    return get_setting("vn_wa_service", "wa") if kind == "wa" else ("tg" if kind == "nc" else "")
 
 
-async def show_vn_countries(e, uid, kind, svc, page=1, extra="0"):
-    prices = await tempora_country_prices(svc)
-    names = await tempora_countries()
-    hid_c, cap = _csv_set("vn_hidden_c", False), vn_max_cost()
-    rows = [(cid, names.get(cid, f"Country {cid}"), cost, cnt) for cid, (cost, cnt) in prices.items() if cnt > 0 and cid not in hid_c and (not cap or cost <= cap)]
-    if not rows:
-        back = "nc_menu" if kind == "nc" else ("cat|single|whatsapp" if kind == "wa" else "vn_sv|app|1")
-        return await safe_show_message(e, f"{P_NO} <b>No numbers available</b> for this service right now.", buttons=[[p_btn("Back", back)]])
-    rows.sort(key=lambda r: r[1].lower())
-    per, total = 10, len(rows)
-    page = max(1, min(page, max(1, (total + per - 1) // per)))
-    btns = [[p_btn(f"{name[:22]} · {cnt} · {format_price(uid, vn_final_inr(cost, kind))}", f"vn_v|{kind}|{svc}|{cid}|{extra}")] for cid, name, cost, cnt in rows[(page - 1) * per: page * per]]
-    nav = []
-    if page > 1:
-        nav.append(p_btn("⬅️ Prev", f"vn_c|{kind}|{svc}|{page - 1}|{extra}"))
-    if page * per < total:
-        nav.append(p_btn("Next ➡️", f"vn_c|{kind}|{svc}|{page + 1}|{extra}"))
-    if nav:
-        btns.append(nav)
-    btns.append([p_btn("Back", "nc_menu" if kind == "nc" else ("cat|single|whatsapp" if kind == "wa" else "vn_sv|app|1"))])
-    svc_name = (await tempora_services()).get(svc, svc) if kind == "app" else vn_kind_label(kind)
-    await safe_show_message(e, f"📲 <b>{html.escape(svc_name)} – Virtual Number</b>\n🌍 {total} countries · Page {page}\nOTP arrives right here; you're refunded automatically if no code comes.", buttons=btns)
 
 
-async def show_vn_confirm(e, uid, kind, svc, cid, extra):
-    price_row = (await tempora_country_prices(svc)).get(cid)
-    if not price_row or price_row[1] <= 0:
-        return await safe_answer_cb(e, "❌ Out of stock for this country.", alert=True)
-    names = await tempora_countries()
-    final = vn_final_inr(price_row[0], kind)
-    extra_line = ""
-    if kind == "nc":
-        fee = nc_fee()
-        extra_line = f"\n🔁 Number-change fee: {format_price(uid, fee)}\n💳 <b>Total: {format_price(uid, final + fee)}</b>"
-    svc_name = (await tempora_services()).get(svc, svc) if kind == "app" else vn_kind_label(kind)
-    pay = final + (nc_fee() if kind == "nc" else 0)
-    await safe_show_message(e, f"📲 <b>{html.escape(svc_name)}</b>\n🌍 {html.escape(names.get(cid, cid))}\n📦 In stock: {price_row[1]}\n💰 Number price: <b>{format_price(uid, final)}</b>{extra_line}\n\n"
-                               f"<i>Refunded automatically if no code arrives within {vn_timeout() // 60} minutes.</i>",
-                            buttons=[[p_btn(f"✅ Buy ({format_price(uid, pay)})", f"vn_b|{kind}|{svc}|{cid}|{pay}|{extra}", style="success")],
-                                     [p_btn("Back", f"vn_c|{kind}|{svc}|1|{extra}")]])
 
 
-def vn_order(oid):
-    return cur.execute("SELECT id, user_id, kind, service, service_name, country_id, country_name, provider_id, phone, cost, price, status, code, msg_id, extra, created FROM virtual_orders WHERE id=?", (oid,)).fetchone()
 
 
-async def vn_notify(o, text, buttons=None):
-    try:
-        if o[13]:
-            return await bot.edit_message(o[1], o[13], text, buttons=buttons)
-    except Exception:
-        pass
-    try:
-        m = await bot.send_message(o[1], text, buttons=buttons)
-        cur.execute("UPDATE virtual_orders SET msg_id=? WHERE id=?", (getattr(m, "id", 0) or 0, o[0]))
-        db.commit()
-    except Exception as ex:
-        logger.warning("vn notify failed: %s", ex)
 
 
-async def vn_refund(oid, new_status="refunded"):
-    """Refund once. Safe to call repeatedly."""
-    o = vn_order(oid)
-    if not o:
-        return False
-    async with get_user_lock(o[1]):
-        cur.execute("UPDATE virtual_orders SET status=? WHERE id=? AND status IN ('waiting','failed')", (new_status, oid))
-        if cur.rowcount == 0:
-            db.commit()
-            return False
-        cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (o[10], o[1]))
-        db.commit()
-    nc_virtual_ctx.pop(oid, None)
-    return True
 
 
-def parse_access_number(txt):
-    """'ACCESS_NUMBER:id:number' -> (id, number) or (None, error text)."""
-    if txt.startswith("ACCESS_NUMBER"):
-        parts = txt.split(":")
-        if len(parts) >= 3:
-            return parts[1], parts[2]
-    return None, txt
 
 
-async def vn_purchase(e, uid, kind, svc, cid, hint_price, extra="0"):
-    if not vn_enabled(kind):
-        return await safe_answer_cb(e, "❌ This service is currently disabled.", alert=True)
-    prow = (await tempora_country_prices(svc)).get(cid)
-    if not prow or prow[1] <= 0:
-        return await safe_answer_cb(e, "❌ Out of stock for this country.", alert=True)
-    cost = prow[0]
-    if (vn_max_cost() and cost > vn_max_cost()) or str(cid) in _csv_set("vn_hidden_c", False):
-        return await safe_answer_cb(e, "❌ This country is not available.", alert=True)
-    num_price = vn_final_inr(cost, kind)
-    total = num_price + (nc_fee() if kind == "nc" else 0)
-    if int(hint_price) != total:
-        await safe_answer_cb(e, f"Price changed to {format_price(uid, total)}. Please confirm again.", alert=True)
-        return await show_vn_confirm(e, uid, kind, svc, cid, extra)
-    client, own_client = None, False
-    if kind == "nc":
-        old = extra
-        if not cur.execute("SELECT 1 FROM orders WHERE user_id=? AND phone=?", (uid, old)).fetchone() or not os.path.exists(f"sessions/{old}.session"):
-            return await safe_answer_cb(e, "❌ This account is not available for automatic change.", alert=True)
-    async with get_user_lock(uid):
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (total, uid, total))
-        if cur.rowcount == 0:
-            db.commit()
-            return await safe_answer_cb(e, f"❌ Insufficient balance! Need {P_INR}{total}", alert=True)
-        db.commit()
-    await e.edit(f"{P_TIME} <b>Getting your number...</b>\nBalance is reserved and refunded if this fails.")
-    pid, number = await tempora_get_number(svc, cid, cost)
-    if not pid:
-        async with get_user_lock(uid):
-            cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (total, uid))
-            db.commit()
-        low = str(number).upper()
-        if "NO_BALANCE" in low or "BAD_KEY" in low:
-            await send_admin_error("TemporaSMS problem", str(number)[:200])
-            msg = "This service is under maintenance. Please try later."
-        elif "NO_NUMBERS" in low:
-            msg = "No numbers are available right now."
-        else:
-            msg = f"Provider said: {html.escape(str(number)[:120])}"
-        return await e.edit(f"{P_NO} <b>Could not get a number.</b>\n{msg}\nYour balance was refunded.", buttons=[[p_btn("Back", f"vn_c|{kind}|{svc}|1|{extra}")]])
-    names = await tempora_countries()
-    svc_name = (await tempora_services()).get(svc, svc)
-    cur.execute("INSERT INTO virtual_orders (user_id, kind, service, service_name, country_id, country_name, provider_id, phone, cost, price, status, extra, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (uid, kind, svc, svc_name, cid, names.get(cid, cid), pid, "+" + re.sub(r"\D", "", number), cost, total, "waiting", extra, time.time()))
-    oid = cur.lastrowid
-    db.commit()
-    phone = "+" + re.sub(r"\D", "", number)
-    if kind == "nc":
-        try:
-            client = (active_orders.get(extra) or {}).get("client")
-            if not client or not client.is_connected():
-                client = TelegramClient(f"sessions/{extra}", API_ID, API_HASH)
-                await client.connect()
-                own_client = True
-            if not await client.is_user_authorized():
-                raise RuntimeError("the account session is no longer active")
-            sent = await client(SendChangePhoneCodeRequest(phone_number=phone, settings=CodeSettings()))
-            nc_virtual_ctx[oid] = {"client": client, "own": own_client, "hash": sent.phone_code_hash, "old": extra, "new": phone}
-        except Exception as ex:
-            await tempora_call("setStatus", id=pid, status=8)
-            cur.execute("UPDATE virtual_orders SET status='failed' WHERE id=?", (oid,))
-            db.commit()
-            await vn_refund(oid)
-            if own_client and client:
-                try: await client.disconnect()
-                except Exception: pass
-            return await e.edit(f"{P_NO} <b>Could not start the number change:</b> {html.escape(str(ex)[:120])}\nYour balance was refunded.", buttons=[[p_btn("Back", "nc_menu")]])
-        await tempora_call("setStatus", id=pid, status=1)
-    else:
-        await tempora_call("setStatus", id=pid, status=1)  # "message sent" - tells the provider we are waiting
-    label = "to change the number" if kind == "nc" else "for your service"
-    m = await e.edit(f"{P_YES} <b>Number ready!</b>\n\n{P_PHONE} <code>{phone}</code>\n🌍 {html.escape(names.get(cid, cid))} · {html.escape(svc_name)}\n"
-                     f"{P_TIME} Waiting for the code {label}...\n\n"
-                     + ("Request is already running; the code will be applied automatically." if kind == "nc" else "Use this number now and request the OTP. It will appear here automatically."),
-                     buttons=[[p_btn("🔄 Check Now", f"vn_check|{oid}"), p_btn("❌ Cancel & Refund", f"vn_cancel|{oid}", style="danger")]])
-    cur.execute("UPDATE virtual_orders SET msg_id=? WHERE id=?", (getattr(m, "id", 0) or 0, oid))
-    db.commit()
-    start_vn_poller(oid)
 
 
-def start_vn_poller(oid):
-    t = vn_tasks.get(oid)
-    if t and not t.done():
-        return
-    vn_tasks[oid] = asyncio.create_task(vn_poll_task(oid))
 
 
-async def vn_handle_code(oid, code):
-    o = vn_order(oid)
-    if not o:
-        return
-    kind = o[2]
-    if kind == "nc":
-        ctx = nc_virtual_ctx.get(oid)
-        if not ctx:
-            await tempora_call("setStatus", id=o[7], status=8)
-            await vn_refund(oid)
-            return await vn_notify(o, f"{P_NO} <b>Number change interrupted</b> (bot restarted). Refunded.", None)
-        try:
-            await ctx["client"](ChangePhoneRequest(phone_number=ctx["new"], phone_code_hash=ctx["hash"], phone_code=re.sub(r"\D", "", code)))
-        except Exception as ex:
-            await vn_refund(oid, "failed")
-            await vn_notify(o, f"{P_NO} <b>Number change failed:</b> {html.escape(str(ex)[:120])}\nYour balance was refunded.", None)
-            await tempora_call("setStatus", id=o[7], status=8)
-            if ctx.get("own"):
-                try: await ctx["client"].disconnect()
-                except Exception: pass
-            return
-        cur.execute("UPDATE virtual_orders SET status='done', code=? WHERE id=? AND status='waiting'", (code, oid))
-        cur.execute("UPDATE orders SET phone=? WHERE user_id=? AND phone=?", (ctx["new"].lstrip("+"), o[1], ctx["old"]))
-        cur.execute("INSERT INTO number_change_requests (user_id, old_phone, new_phone, fee, status, note) VALUES (?,?,?,?,?,?)", (o[1], ctx["old"], ctx["new"].lstrip("+"), o[10], "done", "virtual"))
-        db.commit()
-        await tempora_call("setStatus", id=o[7], status=6)
-        if ctx.get("own"):
-            try: await ctx["client"].disconnect()
-            except Exception: pass
-        nc_virtual_ctx.pop(oid, None)
-        await vn_notify(o, f"{P_YES} <b>Number changed!</b>\n+{ctx['old']} → <b>{ctx['new']}</b>\nLog in with the new number from now on.", None)
-        return await nc_log(f"🔁 <b>Virtual number change #{oid} DONE</b> user <code>{o[1]}</code> +{ctx['old']} → {ctx['new']}")
-    cur.execute("UPDATE virtual_orders SET status='received', code=? WHERE id=? AND status='waiting'", (code, oid))
-    db.commit()
-    await vn_notify(vn_order(oid), f"{P_YES} <b>OTP Received!</b>\n\n{P_PHONE} <code>{o[8]}</code>\n🛠 {html.escape(o[4] or '')} · {html.escape(o[6] or '')}\n{P_TIME} Code: <code>{html.escape(code)}</code>",
-                    [[p_btn("🔁 Another Code", f"vn_again|{oid}"), p_btn("✅ Finish", f"vn_done|{oid}", style="success")]])
 
 
-async def vn_poll_task(oid):
-    """Poll the provider until a code arrives, the order is cancelled, or the timeout hits (then refund)."""
-    while True:
-        o = vn_order(oid)
-        if not o or o[11] != "waiting":
-            return
-        if time.time() - o[15] > vn_timeout():
-            txt = await tempora_call("getStatus", id=o[7])
-            if txt.startswith("STATUS_OK") and ":" in txt:
-                return await vn_handle_code(oid, txt.split(":", 1)[1])
-            await tempora_call("setStatus", id=o[7], status=8)  # provider refunds its side; we refund the user either way
-            if await vn_refund(oid):
-                await vn_notify(o, f"⌛ <b>No code arrived in time.</b>\nOrder cancelled and {format_price(o[1], o[10])} refunded to your balance.", None)
-            return
-        txt = await tempora_call("getStatus", id=o[7])
-        if txt.startswith("STATUS_OK") and ":" in txt:
-            return await vn_handle_code(oid, txt.split(":", 1)[1])
-        if txt.startswith("STATUS_CANCEL"):
-            if await vn_refund(oid):
-                await vn_notify(o, f"❌ <b>The provider cancelled this number.</b>\n{format_price(o[1], o[10])} refunded.", None)
-            return
-        await asyncio.sleep(VN_POLL_SECONDS)
 
 
-async def recover_vn_orders():
-    for (oid,) in cur.execute("SELECT id FROM virtual_orders WHERE status='waiting'").fetchall():
-        o = vn_order(oid)
-        if o and o[2] == "nc" and oid not in nc_virtual_ctx:
-            await tempora_call("setStatus", id=o[7], status=8)
-            await vn_refund(oid)
-            await vn_notify(o, f"{P_NO} <b>Number change interrupted</b> by a restart. {format_price(o[1], o[10])} refunded.", None)
-        else:
-            start_vn_poller(oid)
 
 
-async def vn_user_action(e, uid, data):
-    action, oid = data.split("|")[0], int(data.split("|")[1])
-    o = vn_order(oid)
-    if not o or (o[1] != uid and not is_admin(uid)):
-        return await safe_answer_cb(e, "❌ Order not found.", alert=True)
-    if action == "vn_check":
-        txt = await tempora_call("getStatus", id=o[7])
-        if txt.startswith("STATUS_OK") and ":" in txt and o[11] == "waiting":
-            await e.answer("Code received!", alert=False)
-            return await vn_handle_code(oid, txt.split(":", 1)[1])
-        return await safe_answer_cb(e, "⏳ No code yet. It will appear here automatically.", alert=True)
-    if action == "vn_cancel":
-        if o[11] != "waiting":
-            return await safe_answer_cb(e, "This order is already finished.", alert=True)
-        txt = await tempora_call("getStatus", id=o[7])
-        if txt.startswith("STATUS_OK") and ":" in txt:
-            await e.answer("A code just arrived!", alert=True)
-            return await vn_handle_code(oid, txt.split(":", 1)[1])
-        res = await tempora_call("setStatus", id=o[7], status=8)
-        if "EARLY_CANCEL" in res.upper() or "CANT" in res.upper():
-            return await safe_answer_cb(e, "⏳ The provider doesn't allow cancelling in the first minutes. Try again shortly.", alert=True)
-        if await vn_refund(oid):
-            return await e.edit(f"{P_YES} <b>Cancelled.</b> {format_price(uid, o[10])} refunded to your balance.")
-        return await safe_answer_cb(e, "Already processed.", alert=True)
-    if action == "vn_again":
-        if o[11] != "received":
-            return await safe_answer_cb(e, "Not available.", alert=True)
-        res = await tempora_call("setStatus", id=o[7], status=3)
-        if "ACCESS_RETRY_GET" not in res:
-            return await safe_answer_cb(e, f"Provider: {res[:60] or 'no response'}", alert=True)
-        cur.execute("UPDATE virtual_orders SET status='waiting', created=? WHERE id=?", (time.time() - vn_timeout() + 300, oid))
-        db.commit()
-        start_vn_poller(oid)
-        return await e.edit(f"{P_TIME} <b>Waiting for another code...</b>\n{P_PHONE} <code>{o[8]}</code>", buttons=[[p_btn("✅ Finish", f"vn_done|{oid}")]])
-    if action == "vn_done":
-        await tempora_call("setStatus", id=o[7], status=6)
-        cur.execute("UPDATE virtual_orders SET status='done' WHERE id=? AND status IN ('received','waiting')", (oid,))
-        db.commit()
-        return await e.edit(f"{P_YES} <b>Order completed.</b>\n{P_PHONE} <code>{o[8]}</code>")
 
 
 # ====================== MENUS (screenshot style) ======================
 async def show_categories(event, flow):
-    """Buy Account / Buy Sessions menu. The category buttons under the Server buttons are Server 2's stock."""
+    """Buy Account / Buy Sessions menu. Server 1 + Server 3 only."""
     await _show_categories_core(event, flow)
 
 
@@ -6889,34 +5220,8 @@ def sc_title(text):
     return " ".join(out)
 
 
-async def show_server2_categories(event, flow):
-    """Show only locally stocked Server 2 categories."""
-    rows = cur.execute(
-        "SELECT category, COUNT(*) FROM stock WHERE available=1 GROUP BY category ORDER BY category"
-    ).fetchall()
-    counts = {category: count for category, count in rows}
-    bulk = flow == "bulk"
-    btns = []
-    for key, icon, label in CATEGORIES:
-        if key == "fakescam" or (bulk and key in MANUAL_DELIVERY_CATS):
-            continue
-        count = counts.get(key, 0)
-        if count:
-            btns.append([p_btn(f"{icon} {label} ({count})", f"cat|{flow}|{key}", style="success")])
-    if not btns:
-        msg = f"{P_NO} <b>Server 2 stock is empty right now.</b>"
-    else:
-        msg = (f"🏪 <b>Server 2 – Own Stock</b>\n"
-               f"{P_PKG} Select an account category below.\n"
-               f"{P_USDT} Rate: 1 USDT = {P_INR}{get_usdt_rate()}")
-    btns.append([p_btn("⬅️ Back", "catmenu|" + flow)])
-    await safe_show_message(event, msg, buttons=btns)
-
-
 async def _show_categories_core(event, flow):
     uid = event.sender_id
-    rows = cur.execute("SELECT category, COUNT(*) FROM stock WHERE available=1 GROUP BY category").fetchall()
-    counts = {c: n for c, n in rows}
     bal = (cur.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone() or [0])[0]
     bulk = flow == "bulk"
     if bulk:
@@ -6928,50 +5233,35 @@ async def _show_categories_core(event, flow):
     msg = (head + "---------------------------------\n• Choose Server Based Need\n• Server 1 [ Cheapest Price Mix Quality ]\n"
            "• Server 2 [ High Quality ]\n• Server 3 [ High Quality NO SPAM ]\n"
            f"• Total balance = {format_price(uid, bal)}")
-    if not any(counts.get(k, 0) for k in ("spam_free", "limit_spam", "premium")):
-        msg += f"\n{P_NO} STOCK"
-    btns = []
     s1_cb, s3_cb = ("bs1|1", "bs3|1") if bulk else ("srv_1_pg|1", "srv_3_pg|1")
-    btns += [[p_btn("Server (1)", s1_cb, style="success")], [p_btn("Server (2)", f"catmenu2|{flow}", style="success")],
-             [p_btn("Server (3)", s3_cb, style="success")]]
-    for key, icon, label in CATEGORIES:
-        if key == "fakescam":
-            continue
-        if bulk and key in MANUAL_DELIVERY_CATS:
-            continue
-        btns.append([p_btn(f"{icon} {label} ({counts.get(key, 0)})", f"cat|{flow}|{key}", style="success")])
-    if is_tgshark_online():
-        btns.append([p_btn("🦈 TG-Shark Accounts", "ts_pg|1", style="success")])
-    fk = next((c for c in CATEGORIES if c[0] == "fakescam"), None)
-    if fk:
-        btns.append([p_btn(f"{fk[1]} {fk[2]} ({counts.get('fakescam', 0)})", "cat|%s|fakescam" % flow, style="primary")])
+    btns = [[p_btn("Server (1)", s1_cb, style="success")], [p_btn("Server (2)", "srv_2", style="success")], [p_btn("Server (3)", s3_cb, style="success")]]
     if not bulk:
-        btns.append([p_btn("Number Change - Virtual Account", "nc_menu", style="primary")])
+        btns.append([p_btn("🔁 Number Change", "nc_menu", style="primary")])
+        btns.append([p_btn("🛍️ Buy Channel/Group", "mk_pg|1", style="primary")])
     btns.append([p_btn("🔍 Search All Servers", "srv_search", style="primary")])
     btns.append([p_btn("Cancel", "cancel_action")])
     await safe_show_message(event, msg, buttons=btns)
+
+
+async def render_server2(e, uid):
+    """Server 2 is intentionally empty for now - connect the new API here when it is provided."""
+    await safe_answer_cb(e, "🏪 Server 2 is not set up yet. It will be available soon.", alert=True)
+
+
+async def show_api_placeholder(e, uid):
+    """Api button is intentionally empty for now - build the feature here when it is provided."""
+    await safe_show_message(e, "🔌 <b>Api</b>\n\nThis section is not available yet. It will be enabled soon.", buttons=[[Button.inline("« Back to Main Menu", "menu_main")]])
 
 
 async def show_buy_servers(e, uid=None):
     await show_categories(e, "single")
 
 
-async def category_chooser(e, key):
-    n = (cur.execute("SELECT COUNT(*) FROM stock WHERE available=1 AND category=?", (key,)).fetchone() or [0])[0]
-    vn_ok = vn_enabled("wa" if key == "whatsapp" else "app")
-    btns = [[p_btn(f"📦 Ready Accounts ({n})", f"cat2|single|{key}")]]
-    if vn_ok:
-        btns.append([p_btn("📲 Virtual Number (OTP)", "vn_c|wa|" + vn_service_for("wa") + "|1|0" if key == "whatsapp" else "vn_sv|app|1")])
-    btns.append([p_btn("Back", "catmenu|single")])
-    await safe_show_message(e, f"{cat_icon(key)} <b>{cat_label(key)}</b>\n\nChoose how you want to buy:\n"
-                               f"• <b>Ready Accounts</b> – delivered instantly from stock\n• <b>Virtual Number</b> – a fresh number + OTP delivered here", buttons=btns)
 
 
 async def search_all_servers(e, uid, q):
     ql = q.strip().lower().lstrip("+")
     btns = []
-    for cat, name, icon, n in cur.execute("SELECT category, country_name, MIN(country_icon), COUNT(*) FROM stock WHERE available=1 AND LOWER(country_name) LIKE ? GROUP BY category, country_name LIMIT 8", (f"%{ql}%",)).fetchall():
-        btns.append([p_btn(f"🏪 S2 · {icon} {name} · {cat_label(cat)} ({n})"[:60], f"bc|single|{cat}|{country_hash(name)}")])
     for name in (find_country_matches(q) or [])[:5]:
         btns.append([p_btn(f"🌐 S1 · {country_button_label(name)}"[:60], f"lzt_chk|{LZT_COUNTRIES[name][0]}|1")])
     if is_server3_online():
@@ -7000,16 +5290,8 @@ async def phase6_callbacks(e, uid, data):
     if data == "catmenu|bulk":
         await show_categories(e, "bulk")
         return True
-    if data.startswith("catmenu2|"):
-        flow = data.split("|", 1)[1]
-        await show_server2_categories(e, flow)
-        return True
-    if data in ("cat|single|whatsapp", "cat|single|allapp"):
-        await category_chooser(e, data.split("|")[2])
-        return True
-    if data.startswith("cat2|"):
-        _, flow, key = data.split("|")
-        await show_countries(e, flow, key)
+    if data == "srv_2":
+        await render_server2(e, uid)
         return True
     if data == "srv_search":
         srv_search_state[uid] = True
@@ -7036,47 +5318,6 @@ async def phase6_callbacks(e, uid, data):
     if data.startswith("t3_done|"):
         await e.edit(f"{P_YES} <b>Order finished.</b>\n💡 <i>Tip: Telegram → Settings → Devices → terminate all other sessions.</i>")
         return True
-    # ---- Virtual numbers
-    if data.startswith("vn_sv|"):
-        await show_vn_services(e, uid, int(data.split("|")[2]))
-        return True
-    if data == "vn_ssearch":
-        vn_search_state[uid] = "app"
-        await safe_show_message(e, "🔍 Send the app name to search (e.g. <code>Instagram</code>):", buttons=[[p_btn("Back", "vn_sv|app|1")]])
-        return True
-    if data.startswith("vn_c|"):
-        _, kind, svc, page, extra = data.split("|")
-        if not vn_enabled(kind):
-            await safe_answer_cb(e, "❌ This service is currently disabled.", alert=True)
-            return True
-        await show_vn_countries(e, uid, kind, svc, int(page), extra)
-        return True
-    if data.startswith("vn_v|"):
-        _, kind, svc, cid, extra = data.split("|")
-        await show_vn_confirm(e, uid, kind, svc, cid, extra)
-        return True
-    if data.startswith("vn_b|"):
-        _, kind, svc, cid, price, extra = data.split("|")
-        await vn_purchase(e, uid, kind, svc, cid, price, extra)
-        return True
-    if data.startswith(("vn_check|", "vn_cancel|", "vn_again|", "vn_done|")):
-        await vn_user_action(e, uid, data)
-        return True
-    # ---- Number change: own number vs virtual number
-    if data.startswith("nc_pick|"):
-        phone = data.split("|")[1]
-        if not cur.execute("SELECT 1 FROM orders WHERE user_id=? AND phone=?", (uid, phone)).fetchone() or not os.path.exists(f"sessions/{phone}.session"):
-            await safe_answer_cb(e, "❌ This account is not available for automatic change.", alert=True)
-            return True
-        btns = [[p_btn("📲 Virtual number (automatic)", f"vn_c|nc|tg|1|{phone}")] if vn_enabled("nc") else [],
-                [p_btn("📞 I have my own new number", f"nc_own|{phone}")], [p_btn("Back", "nc_start")]]
-        await safe_show_message(e, f"📞 Account: <code>+{phone}</code>\n\nHow do you want to receive the new number's code?", buttons=[b for b in btns if b])
-        return True
-    if data.startswith("nc_own|"):
-        phone = data.split("|")[1]
-        nc_state[uid] = {"step": "new", "old": phone}
-        await safe_show_message(e, f"📞 Account: <code>+{phone}</code>\n\nSend the <b>NEW</b> phone number (digits with country code).", buttons=[[p_btn("❌ Cancel", "cancel_action")]])
-        return True
     # ---- Profile screen buttons
     if data == "claim_promo":
         await start_promo(e)
@@ -7092,16 +5333,6 @@ async def handle_phase6_text(e, uid, text):
     if uid in srv_search_state:
         srv_search_state.pop(uid, None)
         await search_all_servers(e, uid, text)
-        return True
-    if uid in vn_search_state:
-        vn_search_state.pop(uid, None)
-        svcs = await tempora_services()
-        q = text.strip().lower()
-        hits = [(c, n) for c, n in svcs.items() if q in n.lower() or q == c.lower()][:15]
-        if not hits:
-            await e.reply(f"{P_NO} No app matched.", buttons=[[p_btn("Back", "vn_sv|app|1")]])
-        else:
-            await e.reply("🔍 <b>Matching apps:</b>", buttons=[[p_btn(n[:28], f"vn_c|app|{c}|1|0")] for c, n in hits] + [[p_btn("Back", "vn_sv|app|1")]])
         return True
     return False
 
@@ -7123,30 +5354,7 @@ async def phase6_admin(event, action_data, uid, chat):
         await event.answer(f"Balance: {res.get('balance', res.get('error', 'error'))}"[:190], alert=True)
         return True
 
-    if action_data == "vnset" and has_perm(uid, "p_settings"):
-        await admin_vn_menu(event)
-        return True
-    if action_data.startswith("vn_tgl|") and has_perm(uid, "p_settings"):
-        k = action_data.split("|")[1]
-        set_setting(f"vn_{k}_status", "off" if get_setting(f"vn_{k}_status", "on") == "on" else "on")
-        return await phase6_admin(event, "vnset", uid, chat)
-    if action_data == "vn_curr" and has_perm(uid, "p_settings"):
-        order = ["USD", "INR", "RUB"]
-        cur_c = get_setting("tempora_currency", TEMPORA_PRICE_CURRENCY).upper()
-        set_setting("tempora_currency", order[(order.index(cur_c) + 1) % 3] if cur_c in order else "USD")
-        _vn_cache.clear()
-        return await phase6_admin(event, "vnset", uid, chat)
-    if action_data == "vn_test" and has_perm(uid, "p_settings"):
-        await event.answer("Testing... see the next messages.", alert=False)
-        parts = []
-        for act, kw in (("getBalance", {}), ("getOperators", {}), ("getServices", {}), ("getCountries", {}), ("getPricesV3", {"service": "wa"})):
-            raw = await tempora_call(act, **kw)
-            parts.append(f"<b>{act}</b>: <code>{html.escape(raw[:250] or '(empty)')}</code>")
-        await bot.send_message(chat, "🧪 <b>TemporaSMS raw responses</b>\n\n" + "\n\n".join(parts) +
-                               f"\n\n<i>Check that the prices/balance currency matches the API currency setting ({get_setting('tempora_currency', TEMPORA_PRICE_CURRENCY)}).</i>")
-        return True
-
-    flows = {"s3_key", "s3_id", "s3_markup", "vn_key", "vn_markup"}
+    flows = {"s3_key", "s3_id", "s3_markup"}
     if action_data in flows and has_perm(uid, "p_settings"):
         async with bot.conversation(chat, timeout=300) as conv:
             try:
@@ -7159,14 +5367,6 @@ async def phase6_admin(event, action_data, uid, chat):
                     set_setting("tglion_id", await conv_ask(conv, "🆔 Send your TG-Lion user ID (YourID):"))
                 elif action_data == "s3_markup":
                     set_setting("tglion_markup", int(await conv_ask(conv, "📈 Server 3 markup % over cost:")))
-                elif action_data == "vn_key":
-                    r = await conv_ask(conv, "🔑 Send the TemporaSMS API key:", want_msg=True)
-                    set_setting("tempora_key", r.raw_text.strip())
-                    try: await r.delete()
-                    except Exception: pass
-                elif action_data == "vn_markup":
-                    set_setting("tempora_markup", int(await conv_ask(conv, "📈 Virtual number markup % over cost:")))
-                _vn_cache.clear()
                 _t3_cache.update(at=0.0, data={})
                 await conv.send_message(f"{P_YES} Saved.")
             except ConvCancelled:
@@ -7181,7 +5381,7 @@ async def phase6_admin(event, action_data, uid, chat):
 
 # ======================================================================
 # PHASE 7: ADMIN "API SERVERS & SERVICES" HUB
-#   Server 1 (LZT) / Server 3 (TG-Lion) / Virtual Numbers (TemporaSMS) full settings,
+#   Server 1 (LZT) / Server 3 (TG-Lion) full settings,
 #   balance + health checks, low-balance alerts, price limits, hidden lists, kill switch, reports
 # ======================================================================
 _api_fail = {}
@@ -7236,13 +5436,8 @@ def t3_max_usd():
     return _num(get_setting("t3_max_usd", "0"))
 
 
-def vn_timeout():
-    m = get_setting("vn_timeout_min", "")
-    return int(_num(m) * 60) if _isnum(m) and _num(m) > 0 else VN_TIMEOUT_SECONDS
 
 
-def vn_max_cost():
-    return _num(get_setting("vn_max_cost", "0"))
 
 
 async def admin_flow(chat, fn):
@@ -7292,21 +5487,7 @@ async def api_check_all():
             r.update(ok=False, detail=str(res.get("error", res))[:80])
         return r
 
-    async def vn():
-        cur_c = get_setting("tempora_currency", TEMPORA_PRICE_CURRENCY).upper()
-        r = {"key": "vn", "name": "Virtual Numbers (TemporaSMS)", "ok": None, "balance": None, "currency": cur_c, "detail": "key missing", "ms": 0}
-        if not tempora_key():
-            return r
-        t0 = time.time()
-        txt = await tempora_call("getBalance")
-        r["ms"] = int((time.time() - t0) * 1000)
-        if txt.startswith("ACCESS_BALANCE"):
-            r.update(ok=True, balance=_num(txt.split(":", 1)[1]), detail="OK")
-        else:
-            r.update(ok=False, detail=(txt or "no response")[:80])
-        return r
-
-    return await asyncio.gather(s1(), s3(), vn())
+    return await asyncio.gather(s1(), s3())
 
 
 def _status_icon(r):
@@ -7348,20 +5529,15 @@ async def api_health_loop():
 # ---------------- menus ----------------
 async def admin_api_hub(event):
     onoff = lambda b: "🟢 ON" if b else "🔴 OFF"
-    s2_stock = (cur.execute("SELECT COUNT(*) FROM stock WHERE available=1").fetchone() or [0])[0]
     pool = (cur.execute("SELECT COUNT(*) FROM api_credentials").fetchone() or [0])[0]
     k3, i3 = tglion_creds()
-    vn_on = " ".join(f"{vn_kind_label(k)} {'🟢' if get_setting(f'vn_{k}_status', 'on') == 'on' else '🔴'}" for k in ("wa", "app", "nc"))
     msg = (f"{PE_CROWN} <b>API SERVERS & SERVICES</b>\n━━━━━━━━━━━━━━━━━━━━\n"
            f"🌐 <b>Server 1 – LZT Market</b>\n   {onoff(is_server1_online())} · Token {'✅' if resolve_lzt_token() else '❌'} · Markup {get_setting('lzt_global_markup', '20')}% · Refresh {int(_num(get_setting('lzt_cache_seconds', ''), LZT_CACHE_REFRESH_SECONDS))}s\n\n"
-           f"🏪 <b>Server 2 – Own stock</b>\n   {s2_stock} accounts available · managed from Add/Manage Stock\n\n"
            f"🦁 <b>Server 3 – TG-Lion</b>\n   {onoff(is_server3_online())} · Credentials {'✅' if (k3 and i3) else '❌'} · Markup {get_setting('tglion_markup', '20')}%\n\n"
-           f"📲 <b>Virtual Numbers – TemporaSMS</b>\n   Key {'✅' if tempora_key() else '❌'} · {vn_on}\n   API currency {get_setting('tempora_currency', TEMPORA_PRICE_CURRENCY).upper()} · Markup {get_setting('tempora_markup', '0')}% · OTP timeout {vn_timeout() // 60} min\n\n"
            f"🔑 <b>Telegram API credential pool:</b> {pool} (+ .env primary)\n"
-           f"🚨 <b>Low-balance alerts:</b> S1 {get_setting('low_s1', '0')} RUB · S3 {get_setting('low_s3', '0')} USD · VN {get_setting('low_vn', '0')}")
+           f"🚨 <b>Low-balance alerts:</b> S1 {get_setting('low_s1', '0')} RUB · S3 {get_setting('low_s3', '0')} USD")
     btns = [[Button.inline("🌐 Server 1 Settings", "adm_lztset"), Button.inline("🦁 Server 3 Settings", "adm_s3set")],
-            [Button.inline("📲 Virtual Numbers Settings", "adm_vnset"), Button.inline("🦈 TG-Shark", "adm_tsset")],
-            [Button.inline("🏪 Server 2 Stock", "adm_catmenu"), Button.inline("🔑 Telegram API Pool", "adm_apimenu")],
+            [Button.inline("🔑 Telegram API Pool", "adm_apimenu")],
             [Button.inline("🔄 Check All APIs", "adm_apicheck"), Button.inline("📊 Orders Report", "adm_apirep")],
             [Button.inline("🚨 Low-Balance Alerts", "adm_apialert"), Button.inline("🛑 Kill Switch", "adm_apikill")],
             [Button.inline("Back", "adm_adminmain")]]
@@ -7393,37 +5569,20 @@ async def admin_s3_menu(event):
     await event.edit("🦁 <b>Server 3 (TG-Lion) Settings</b>", buttons=btns)
 
 
-async def admin_vn_menu(event):
-    on = lambda k: "🟢" if get_setting(f"vn_{k}_status", "on") == "on" else "🔴"
-    btns = [[Button.inline(f"🔑 API Key ({'✅' if tempora_key() else '❌'})", "adm_vn_key"), Button.inline("💰 Balance", "adm_vn_bal")],
-            [Button.inline(f"📈 Global Markup ({get_setting('tempora_markup', '0')}%)", "adm_vn_markup"), Button.inline("📈 Per-Service Markup", "adm_vn_smark")],
-            [Button.inline(f"💱 API currency: {get_setting('tempora_currency', TEMPORA_PRICE_CURRENCY).upper()}", "adm_vn_curr"), Button.inline(f"⏱ OTP Timeout ({vn_timeout() // 60} min)", "adm_vn_timeout")],
-            [Button.inline(f"WhatsApp {on('wa')}", "adm_vn_tgl|wa"), Button.inline(f"All App {on('app')}", "adm_vn_tgl|app"), Button.inline(f"Num Change {on('nc')}", "adm_vn_tgl|nc")],
-            [Button.inline(f"🆔 WhatsApp code ({get_setting('vn_wa_service', 'wa')})", "adm_vn_wasvc"), Button.inline(f"🔁 NC Fee (₹{nc_fee()})", "adm_ncmenu")],
-            [Button.inline(f"⭐ Featured Apps ({len(_csv_set('vn_featured', False))})", "adm_vn_feat"), Button.inline(f"🚫 Hidden Apps ({len(_csv_set('vn_hidden_svc', False))})", "adm_vn_hideapp")],
-            [Button.inline(f"🚫 Hidden Countries ({len(_csv_set('vn_hidden_c', False))})", "adm_vn_hidec"), Button.inline(f"💲 Max Cost ({get_setting('vn_max_cost', '0') or '0'})", "adm_vn_maxcost")],
-            [Button.inline(f"💲 RUB per USD ({get_setting('rub_per_usd', '90')})", "adm_vn_rubusd"), Button.inline(f"➕ Flat markup (${get_setting('tempora_flat_usd', '0.05')})", "adm_vn_flat")],
-            [Button.inline("🧪 Test API", "adm_vn_test"), Button.inline("⬅️ API Hub", "adm_apihub")]]
-    await event.edit("📲 <b>TemporaSMS Virtual Numbers Settings</b>\n<i>Used for WhatsApp, All App Acc and Number Change.</i>", buttons=btns)
 
 
 async def orders_report_text():
     cols = [r[1] for r in cur.execute("PRAGMA table_info(orders)").fetchall()]
     lines = ["📊 <b>Orders Report by Server / Service</b>\n━━━━━━━━━━━━━━━━━━━━"]
-    rows = cur.execute("SELECT COALESCE(server,'Server 2'), COUNT(*), COALESCE(SUM(price),0) FROM orders GROUP BY COALESCE(server,'Server 2') ORDER BY 3 DESC").fetchall()
+    rows = cur.execute("SELECT COALESCE(server,'Other'), COUNT(*), COALESCE(SUM(price),0) FROM orders GROUP BY COALESCE(server,'Other') ORDER BY 3 DESC").fetchall()
     for name, n, amt in rows:
         extra = ""
         if "date" in cols:
-            n7, a7 = cur.execute("SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders WHERE COALESCE(server,'Server 2')=? AND date >= datetime('now','-7 days')", (name,)).fetchone()
+            n7, a7 = cur.execute("SELECT COUNT(*), COALESCE(SUM(price),0) FROM orders WHERE COALESCE(server,'Other')=? AND date >= datetime('now','-7 days')", (name,)).fetchone()
             extra = f" · 7d: {n7} / {P_INR}{a7}"
         lines.append(f"• <b>{html.escape(name)}</b>: {n} orders · {P_INR}{amt}{extra}")
     if not rows:
         lines.append("No orders yet.")
-    v = cur.execute("SELECT kind, status, COUNT(*), COALESCE(SUM(price),0) FROM virtual_orders GROUP BY kind, status ORDER BY kind").fetchall()
-    if v:
-        lines.append("\n📲 <b>Virtual number orders</b>")
-        for kind, st, n, amt in v:
-            lines.append(f"• {vn_kind_label(kind)} · {st}: {n} ({P_INR}{amt})")
     return "\n".join(lines)
 
 
@@ -7447,7 +5606,7 @@ async def phase7_admin(event, action_data, uid, chat):
         await event.edit(await orders_report_text(), buttons=[[Button.inline("⬅️ API Hub", "adm_apihub")]])
         return True
     if action_data == "apikill":
-        keys = ["server1_status", "server3_status", "vn_wa_status", "vn_app_status", "vn_nc_status"]
+        keys = ["server1_status", "server3_status"]
         if any(get_setting(k, "on") == "on" for k in keys):
             set_setting("api_prev_state", json.dumps({k: get_setting(k, "on") for k in keys}))
             for k in keys:
@@ -7467,8 +5626,7 @@ async def phase7_admin(event, action_data, uid, chat):
         async def f(conv):
             a = _num(await conv_ask(conv, "🚨 Alert when Server 1 market balance is below (RUB). 0 = off:"))
             b = _num(await conv_ask(conv, "🚨 Alert when Server 3 balance is below (USD). 0 = off:"))
-            c = _num(await conv_ask(conv, "🚨 Alert when TemporaSMS balance is below (API currency). 0 = off:"))
-            set_setting("low_s1", a); set_setting("low_s3", b); set_setting("low_vn", c)
+            set_setting("low_s1", a); set_setting("low_s3", b)
             await conv.send_message(f"{P_YES} Saved. Checks run every 30 min; one alert per 6 hours per provider.")
         await admin_flow(chat, f)
         return True
@@ -7577,62 +5735,12 @@ async def phase7_admin(event, action_data, uid, chat):
         return True
 
     # ----- Virtual numbers
-    if action_data == "vn_bal":
-        txt = await tempora_call("getBalance")
-        await event.answer((f"TemporaSMS: {txt}" if txt else "No response from the API")[:190], alert=True)
-        return True
-    if action_data == "vn_smark":
-        async def f(conv):
-            kind = (await conv_ask(conv, "Which service? <code>wa</code> (WhatsApp), <code>app</code> (All App), <code>nc</code> (Number Change):")).lower()
-            if kind not in ("wa", "app", "nc"):
-                raise ValueError("service must be wa, app or nc")
-            pct = int(await conv_ask(conv, f"📈 Markup % for {vn_kind_label(kind)} (-1 = use global):"))
-            set_setting(f"vn_markup_{kind}", "" if pct < 0 else pct)
-            await conv.send_message(f"{P_YES} {vn_kind_label(kind)} markup {'= global' if pct < 0 else f'= {pct}%'}.")
-        await admin_flow(chat, f)
-        return True
-    if action_data == "vn_timeout":
-        async def f(conv):
-            m_ = _num(await conv_ask(conv, "⏱ Minutes to wait for an OTP before auto-refund (2-60):"))
-            m_ = max(2, min(60, m_))
-            set_setting("vn_timeout_min", m_)
-            await conv.send_message(f"{P_YES} OTP timeout = {m_:g} min (applies to new orders).")
-        await admin_flow(chat, f)
-        return True
-    if action_data == "vn_wasvc":
-        async def f(conv):
-            c = (await conv_ask(conv, "🆔 Provider service code for WhatsApp (usually <code>wa</code>):")).lower()
-            if not re.fullmatch(r"[a-z0-9_]{1,12}", c):
-                raise ValueError("invalid code")
-            set_setting("vn_wa_service", c); _vn_cache.clear()
-            await conv.send_message(f"{P_YES} WhatsApp service code = {c}.")
-        await admin_flow(chat, f)
-        return True
-    if action_data in ("vn_feat", "vn_hideapp", "vn_hidec"):
-        key, label = {"vn_feat": ("vn_featured", "⭐ Featured app codes (shown first)"),
-                      "vn_hideapp": ("vn_hidden_svc", "🚫 App codes to hide"),
-                      "vn_hidec": ("vn_hidden_c", "🚫 Country IDs to hide")}[action_data]
-        async def f(conv):
-            raw = await conv_ask(conv, f"{label}, comma separated, or <code>none</code> (use the provider's codes/ids as shown by Test API):")
-            vals = [] if raw.lower() == "none" else [c.strip() for c in raw.split(",") if c.strip()]
-            set_setting(key, ",".join(vals)); _vn_cache.clear()
-            await conv.send_message(f"{P_YES} Saved ({len(vals)}).")
-        await admin_flow(chat, f)
-        return True
-    if action_data == "vn_maxcost":
-        async def f(conv):
-            v = _num(await conv_ask(conv, "💲 Max provider cost per number (API currency, 0 = no cap):"))
-            set_setting("vn_max_cost", max(0, v))
-            await conv.send_message(f"{P_YES} Max cost = {'none' if v <= 0 else v}.")
-        await admin_flow(chat, f)
-        return True
     return False
 
 
 # ======================================================================
-# PHASE 8: NEW MAIN MENU (More / Api / Withdraw / Marketplace), 5 CURRENCIES, LANGUAGES,
-#          TG-SHARK-STYLE SELL FLOW WITH ADMIN APPROVAL, MARKETPLACE, DOWNLOAD SESSIONS,
-#          SERVICES GRID FOR VIRTUAL NUMBERS, TG-SHARK API (SERVER 2 LIVE STOCK)
+# PHASE 8: NEW MAIN MENU (More / Withdraw / Marketplace), 5 CURRENCIES, LANGUAGES,
+#          SELL FLOW WITH ADMIN APPROVAL, MARKETPLACE, DOWNLOAD SESSIONS
 # ======================================================================
 sell_state = {}   # uid -> in-progress sell submission conversation
 
@@ -7820,7 +5928,7 @@ async def market_admin_menu(event):
     await event.edit(f"🛍️ <b>Manage Marketplace</b>\nAvailable items: {n}", buttons=btns)
 
 
-# ---------------- SELL ACCOUNT (TG-Shark style, admin approval) ----------------
+# ---------------- SELL ACCOUNT (admin approval) ----------------
 SELL_FORMS = {"phone": "Add Single Acc", "zip": "Add ZIP", "string": "🔑 Session String", "hex": "🧬 Hex Auth Key"}
 
 
@@ -7924,7 +6032,7 @@ async def sell_validate(client):
         return None, "Could not read the phone number from this session."
     if cur.execute("SELECT 1 FROM blacklisted_phones WHERE phone=?", (phone,)).fetchone():
         return None, "This number is blacklisted."
-    if cur.execute("SELECT 1 FROM stock WHERE phone=?", (phone,)).fetchone() or cur.execute("SELECT 1 FROM sell_submissions WHERE phone=? AND status IN ('pending','approved')", (phone,)).fetchone():
+    if cur.execute("SELECT 1 FROM sell_submissions WHERE phone=? AND status IN ('pending','approved')", (phone,)).fetchone():
         return None, "This number is already listed or under review."
     name, flag, iso = phone_country(phone)
     row = sell_country(iso) if iso != "--" else None
@@ -8055,7 +6163,7 @@ async def handle_sell_text(e, uid, text):
             sell_state.pop(uid, None)
             await e.reply(f"{P_NO} Today's quota for {iso} is full.")
             return True
-        if cur.execute("SELECT 1 FROM blacklisted_phones WHERE phone=?", (phone,)).fetchone() or cur.execute("SELECT 1 FROM stock WHERE phone=?", (phone,)).fetchone() or \
+        if cur.execute("SELECT 1 FROM blacklisted_phones WHERE phone=?", (phone,)).fetchone() or \
            cur.execute("SELECT 1 FROM sell_submissions WHERE phone=? AND status IN ('pending','approved')", (phone,)).fetchone():
             sell_state.pop(uid, None)
             await e.reply(f"{P_NO} This number is blacklisted, already listed or under review.")
@@ -8189,15 +6297,11 @@ async def sell_admin_decide(e, uid, action, phone):
                 except Exception:
                     pass
     if action == "app":
-        cat = "limit_spam" if is_spam else "spam_free"
-        list_price = find_existing_price(country, cat, year) or max(1, int(payout * 1.5))
         async with get_user_lock(t_uid):
             cur.execute("UPDATE sell_submissions SET status='approved' WHERE phone=? AND status='pending'", (phone,))
             if cur.rowcount == 0:
                 db.commit()
                 return await safe_answer_cb(e, "⚠️ Already processed.", alert=True)
-            cur.execute("INSERT OR REPLACE INTO stock (phone, session_file, country_name, country_icon, account_year, category, price, available, twofa, seller_id, spam_status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (phone, f"sessions/{phone}.session", country, flag, year, cat, list_price, 1, twofa or "None", t_uid, "spam" if is_spam else "clean"))
             cur.execute("UPDATE users SET sales_balance = COALESCE(sales_balance,0) + ? WHERE user_id=?", (payout, t_uid))
             db.commit()
         try:
@@ -8239,7 +6343,6 @@ async def sell_admin_decide(e, uid, action, phone):
 async def download_sessions(e, chat):
     """Zip every approved session file, send it to the admin, then delete the temp zip."""
     rows = cur.execute("SELECT phone FROM sell_submissions WHERE status='approved'").fetchall()
-    rows += [r for r in cur.execute("SELECT phone FROM stock WHERE session_file != '' AND session_file IS NOT NULL").fetchall() if r not in rows]
     path = f"sessions_export_{int(time.time())}.zip"
     n, nums = 0, []
     try:
@@ -8260,241 +6363,36 @@ async def download_sessions(e, chat):
             os.remove(path)
 
 
-# ---------------- TEMPORASMS: RUB pricing, getNumberV2, services grid ----------------
-def vn_final_inr(cost, kind=None):
-    """Provider cost -> USD (RUB / 90 by default) -> + optional % + flat USD markup -> INR."""
-    cur_code = (get_setting("tempora_currency", TEMPORA_PRICE_CURRENCY) or "RUB").upper()
-    rate = get_usdt_rate()
-    if cur_code == "RUB":
-        usd = _num(cost) / max(_num(get_setting("rub_per_usd", "90"), 90.0), 0.01)
-    elif cur_code == "INR":
-        usd = _num(cost) / max(rate, 0.01)
-    else:
-        usd = _num(cost)
-    own = get_setting(f"vn_markup_{kind}", "") if kind else ""
-    pct = _num(own, 0.0) if own != "" else _num(get_setting("tempora_markup", "0"), 0.0)
-    usd = usd * (1 + pct / 100) + _num(get_setting("tempora_flat_usd", "0.05"), 0.05)
-    return max(1, int(math.ceil(usd * rate)))
 
 
-async def tempora_get_number(svc, cid, cost):
-    """getNumberV2 (type=best) returns JSON; fall back to the plain getNumber protocol."""
-    txt = await tempora_call("getNumberV2", service=svc, country=cid, type="best")
-    try:
-        j = json.loads(txt)
-    except ValueError:
-        j = None
-    if isinstance(j, dict) and j.get("activationId"):
-        return str(j["activationId"]), str(j.get("phoneNumber", ""))
-    txt2 = await tempora_call("getNumber", service=svc, country=cid, maxPrice=str(cost))
-    pid, num = parse_access_number(txt2)
-    if pid:
-        return pid, num
-    return None, (json.dumps(j)[:140] if isinstance(j, dict) else (txt or txt2 or "no response"))
 
 
-FEATURED_SERVICES = [("tg", "✈️", "Telegram"), ("wa", "💬", "WhatsApp"), ("ig", "📸", "Instagram"), ("go", "🔍", "Google / Gmail / YouTube"),
-                     ("lf", "🎵", "TikTok"), ("fb", "👥", "Facebook"), ("tw", "🐦", "Twitter / X"), ("ds", "👾", "Discord"),
-                     ("dr", "🧠", "OpenAI / ChatGPT"), ("fu", "👻", "Snapchat")]
 
 
-async def show_vn_services(e, uid, page=1, query=""):
-    if not vn_enabled("app"):
-        return await safe_show_message(e, f"{P_NO} <b>Virtual numbers are not available right now.</b>", buttons=[[Button.inline("« Back to Main Menu", "menu_main")]])
-    svcs = await tempora_services()
-    hidden = _csv_set("vn_hidden_svc", False)
-    feat = [(c, f"{ic} {nm}") for c, ic, nm in FEATURED_SERVICES if c not in hidden and (not svcs or c in svcs)]
-    taken = {c for c, _ in feat}
-    extra_feat = [x.strip() for x in get_setting("vn_featured", "").split(",") if x.strip() and x.strip() not in taken and x.strip() not in hidden]
-    feat += [(c, svcs.get(c, c)) for c in extra_feat if (not svcs or c in svcs)]
-    taken = {c for c, _ in feat}
-    rest = sorted(((c, n) for c, n in svcs.items() if c not in hidden and c not in taken), key=lambda kv: kv[1].lower())
-    items = feat + rest
-    if query:
-        q = query.lower()
-        items = [kv for kv in items if q in kv[1].lower() or q == kv[0].lower()]
-    if not items:
-        return await safe_show_message(e, f"{P_NO} No services found.", buttons=[[Button.inline("« Back to Main Menu", "menu_main")]])
-    per = 10
-    pages = max(1, (len(items) + per - 1) // per)
-    page = max(1, min(page, pages))
-    chunk = items[(page - 1) * per: page * per]
-    btns = []
-    for i in range(0, len(chunk), 2):
-        btns.append([Button.inline(l[:30], f"vn_c|app|{c}|1|0") for c, l in chunk[i:i + 2]])
-    nav = []
-    if page > 1:
-        nav.append(Button.inline("⬅️ Prev", f"vn_sv|app|{page - 1}"))
-    nav.append(Button.inline(f"📄 {page}/{pages}", "noop"))
-    if page < pages:
-        nav.append(Button.inline("Next ➡️", f"vn_sv|app|{page + 1}"))
-    btns.append(nav)
-    btns.append([Button.inline("🔍 Search Any Service", "vn_ssearch"), Button.inline("📜 My Activations", "vn_mine")])
-    btns.append([Button.inline("« Back to Main Menu", "menu_main")])
-    await safe_show_message(e, "🔌 <b>Virtual Numbers</b>\nChoose the service you need an OTP for:", buttons=btns)
 
 
-async def show_vn_mine(e, uid):
-    rows = cur.execute("SELECT service_name, country_name, phone, status, code, price FROM virtual_orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
-    icon = {"waiting": "⏳", "received": "✅", "done": "✅", "refunded": "↩️", "failed": "❌", "cancelled": "❌"}
-    lines = ["📜 <b>My Activations</b>\n"]
-    for svc, ctry, ph, st, code, price in rows:
-        lines.append(f"{icon.get(st, '•')} <b>{html.escape(svc or '')}</b> · {html.escape(ctry or '')}\n   📞 <code>{ph}</code> · {format_price(uid, price)}" + (f"\n   🔑 <code>{html.escape(code)}</code>" if code else ""))
-    if not rows:
-        lines.append("No activations yet.")
-    await safe_show_message(e, "\n".join(lines), buttons=[[Button.inline("⬅️ Services", "vn_sv|app|1")], [Button.inline("« Back to Main Menu", "menu_main")]])
 
 
-# ---------------- TG-SHARK API (Server 2 live stock) ----------------
-TGSHARK_BASE_URL = os.getenv("TGSHARK_BASE_URL", "https://tgsharkapi.store/api/v1").rstrip("/")
-TGSHARK_API_KEY = os.getenv("TGSHARK_API_KEY", "").strip()
-_ts_cache = {"at": 0.0, "data": {}}
 
 
-def tgshark_key():
-    return TGSHARK_API_KEY or get_setting("tgshark_key")
 
 
-def is_tgshark_online():
-    return bool(tgshark_key()) and get_setting("tgshark_status", "on") == "on"
 
 
-async def tgshark_request(action, **params):
-    """Best-effort client (the provider's docs were not available): GET base?action=..&api_key=.. with the key also sent as a header."""
-    key = tgshark_key()
-    if not key:
-        return {"error": "TG-Shark API key is not configured"}
-    q = {"action": action, "api_key": key}
-    q.update({k: v for k, v in params.items() if v not in (None, "")})
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25), headers={"Authorization": f"Bearer {key}", "X-API-Key": key}) as s:
-            async with s.get(TGSHARK_BASE_URL, params=q) as r:
-                text = await r.text()
-        try:
-            data = json.loads(text)
-            return data if isinstance(data, (dict, list)) else {"raw": str(data)}
-        except ValueError:
-            return {"raw": text[:300]}
-    except Exception as ex:
-        return {"error": f"request failed: {str(ex)[:120]}"}
 
 
-def _pick_key(d, *keys, default=None):
-    for k in keys:
-        if isinstance(d, dict) and d.get(k) not in (None, ""):
-            return d[k]
-    return default
 
 
-def ts_final_inr(price_usd):
-    markup = _num(get_setting("tgshark_markup", "20"), 20.0)
-    return max(1, int(math.ceil(_num(price_usd) * get_usdt_rate() * (1 + markup / 100))))
 
 
-async def tgshark_countries(force=False):
-    """{CODE: {name, qty, price(USD)}} from getCountrys, tolerant to list/dict layouts. Cached 2 minutes."""
-    if not force and time.time() - _ts_cache["at"] < 120 and _ts_cache["data"]:
-        return _ts_cache["data"]
-    res = await tgshark_request("getCountrys")
-    node = res
-    if isinstance(res, dict):
-        node = next((res[k] for k in ("countries", "data", "result") if k in res), res)
-    out = {}
-    items = node.items() if isinstance(node, dict) else enumerate(node if isinstance(node, list) else [])
-    for k, v in items:
-        if not isinstance(v, dict):
-            continue
-        code = str(_pick_key(v, "code", "country", "country_code", "iso", "id", default=k)).upper()
-        qty = int(_num(_pick_key(v, "qty", "count", "stock", "available", "left"), 0))
-        price = _num(_pick_key(v, "price", "cost", "rate"))
-        if qty > 0 and price > 0:
-            out[code] = {"name": str(_pick_key(v, "name", "title", "country_name", default=code)), "qty": qty, "price": price}
-    if out:
-        _ts_cache.update(at=time.time(), data=out)
-    return out or _ts_cache["data"]
 
 
-async def render_tgshark_page(e, uid, page=1):
-    if not is_tgshark_online():
-        return await safe_show_message(e, f"{P_NO} <b>TG-Shark stock is currently unavailable.</b>", buttons=[[Button.inline("Back", "catmenu|single")]])
-    countries = await tgshark_countries()
-    if not countries:
-        return await safe_show_message(e, f"{P_NO} <b>No TG-Shark stock right now</b> (or the API is unreachable).", buttons=[[Button.inline("🔄 Retry", "ts_pg|1")], [Button.inline("Back", "catmenu|single")]])
-    items = sorted(countries.items(), key=lambda kv: kv[1]["name"])
-    per = 10
-    page = max(1, min(page, max(1, (len(items) + per - 1) // per)))
-    btns = [[Button.inline(f"{c['name'][:22]} · {c['qty']} · {format_price(uid, ts_final_inr(c['price']))}", f"ts_view|{code}")] for code, c in items[(page - 1) * per: page * per]]
-    nav = []
-    if page > 1:
-        nav.append(Button.inline("⬅️ Prev", f"ts_pg|{page - 1}"))
-    if page * per < len(items):
-        nav.append(Button.inline("Next ➡️", f"ts_pg|{page + 1}"))
-    if nav:
-        btns.append(nav)
-    btns.append([Button.inline("Back", "catmenu|single")])
-    await safe_show_message(e, f"🦈 <b>TG-Shark – Server 2 Live Stock</b>\n🌍 {len(items)} countries · Page {page}\n\nPick a country:", buttons=btns)
 
 
-async def ts_view(e, uid, code):
-    c = (await tgshark_countries()).get(code)
-    if not c:
-        return await safe_show_message(e, f"{P_NO} Out of stock.", buttons=[[Button.inline("Back", "ts_pg|1")]])
-    final = ts_final_inr(c["price"])
-    await safe_show_message(e, f"🦈 <b>{html.escape(c['name'])}</b>\n\n📦 In stock: <b>{c['qty']}</b>\n💰 Price: <b>{format_price(uid, final)}</b>",
-                            buttons=[[Button.inline(f"🛒 Buy for {format_price(uid, final)}", f"ts_buy|{code}|{final}", style="success")], [Button.inline("Back", "ts_pg|1")]])
 
 
-async def ts_buy(e, uid, code, hint):
-    c = (await tgshark_countries()).get(code)
-    if not c:
-        return await safe_answer_cb(e, "❌ Out of stock.", alert=True)
-    final = ts_final_inr(c["price"])
-    if int(hint) != final:
-        await safe_answer_cb(e, f"Price changed to {format_price(uid, final)}. Confirm again.", alert=True)
-        return await ts_view(e, uid, code)
-    async with get_user_lock(uid):
-        cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (final, uid, final))
-        if cur.rowcount == 0:
-            db.commit()
-            return await safe_answer_cb(e, f"❌ Insufficient balance! Need {P_INR}{final}", alert=True)
-        db.commit()
-    await e.edit(f"{P_TIME} <b>Buying from TG-Shark...</b>\nBalance is reserved and refunded if this fails.")
-    res = await tgshark_request("getNumber", country=code)
-    number = str(_pick_key(res if isinstance(res, dict) else {}, "number", "phone", "phoneNumber", "Number", default="") or "")
-    if not number or (isinstance(res, dict) and (res.get("error") or res.get("success") is False or res.get("status") in ("error", "fail"))):
-        async with get_user_lock(uid):
-            cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (final, uid))
-            db.commit()
-        err = str((res.get("error") or res.get("message") or res.get("raw") or res) if isinstance(res, dict) else res)[:150]
-        return await e.edit(f"{P_NO} <b>Purchase failed</b>\n<code>{html.escape(err)}</code>\nYour balance was refunded.", buttons=[[Button.inline("Back", "ts_pg|1")]])
-    digits = re.sub(r"\D", "", number)
-    cur.execute("INSERT INTO orders (user_id, country, year, price, phone, otp, server, item_ref) VALUES (?,?,?,?,?,?,?,?)", (uid, c["name"], 2024, final, "+" + digits, None, "Server 2 (TG-Shark)", digits))
-    db.commit()
-    try:
-        await log_primary_purchase(uid, c["name"], final, final, 2024, 1)
-    except Exception:
-        pass
-    await e.edit(f"{P_YES} <b>Account Purchased (TG-Shark)!</b>\n\n{P_PHONE} <code>+{digits}</code>\n🏳️ {html.escape(c['name'])}\n💰 {format_price(uid, final)}\n\nLog in with this number, then tap <b>Get Code</b>.",
-                 buttons=[[Button.inline("🔑 Get Code", f"ts_code|{digits}", style="success"), Button.inline("🚪 Finish", f"ts_done|{digits}", style="danger")]])
 
 
-async def ts_code(e, uid, digits):
-    row = cur.execute("SELECT phone FROM orders WHERE user_id=? AND server='Server 2 (TG-Shark)' AND item_ref=? ORDER BY id DESC LIMIT 1", (uid, digits)).fetchone()
-    if not row:
-        return await safe_answer_cb(e, "❌ Order not found or not yours.", alert=True)
-    await e.answer("Checking for the login code...", alert=False)
-    res = await tgshark_request("getCode", number="+" + digits)
-    code = _pick_key(res if isinstance(res, dict) else {}, "code", "otp", "Code")
-    if not code:
-        return await safe_answer_cb(e, "⏳ Code not available yet. Request it in Telegram and try again.", alert=True)
-    pw = _pick_key(res, "pass", "password", "2fa")
-    cur.execute("UPDATE orders SET otp=? WHERE user_id=? AND item_ref=?", (str(code), uid, digits))
-    db.commit()
-    try:
-        await e.edit(f"{P_YES} <b>Login Code</b>\n\n{P_PHONE} <code>{row[0]}</code>\n{P_TIME} Code: <code>{html.escape(str(code))}</code>\n🔐 2FA: <code>{html.escape(str(pw)) if pw else 'None'}</code>",
-                     buttons=[[Button.inline("🔄 Get Code Again", f"ts_code|{digits}"), Button.inline("🚪 Finish", f"ts_done|{digits}")]])
-    except MessageNotModifiedError:
-        pass
 
 
 # ---------------- CALLBACKS ----------------
@@ -8559,27 +6457,6 @@ async def phase8_callbacks(e, uid, data):
         return True
     if data.startswith("mk_buy|"):
         await market_buy(e, uid, int(data.split("|")[1]))
-        return True
-    # ---- virtual numbers extras
-    if data == "vn_mine":
-        await show_vn_mine(e, uid)
-        return True
-    # ---- TG-Shark
-    if data.startswith("ts_pg|"):
-        await render_tgshark_page(e, uid, int(data.split("|")[1]))
-        return True
-    if data.startswith("ts_view|"):
-        await ts_view(e, uid, data.split("|")[1])
-        return True
-    if data.startswith("ts_buy|"):
-        _, code, price = data.split("|")
-        await ts_buy(e, uid, code, price)
-        return True
-    if data.startswith("ts_code|"):
-        await ts_code(e, uid, data.split("|")[1])
-        return True
-    if data.startswith("ts_done|"):
-        await e.edit(f"{P_YES} <b>Order finished.</b>")
         return True
     return False
 
@@ -8718,58 +6595,6 @@ async def phase8_admin(event, action_data, uid, chat):
         await admin_flow(chat, f)
         return True
 
-    # ---- TemporaSMS extras
-    if action_data in ("vn_rubusd", "vn_flat"):
-        async def f(conv):
-            if action_data == "vn_rubusd":
-                v = _num(await conv_ask(conv, "💲 How many RUB equal 1 USD? (e.g. 90):"))
-                if v <= 0:
-                    raise ValueError("must be > 0")
-                set_setting("rub_per_usd", v)
-            else:
-                v = _num(await conv_ask(conv, "➕ Flat markup in USD added to every number (e.g. 0.05):"))
-                set_setting("tempora_flat_usd", max(0, v))
-            await conv.send_message(f"{P_YES} Saved.")
-        await admin_flow(chat, f)
-        return True
-
-    # ---- TG-Shark settings
-    if action_data == "tsset":
-        btns = [[Button.inline(f"🔑 API Key ({'✅' if tgshark_key() else '❌'})", "adm_ts_key"), Button.inline(f"📈 Markup ({get_setting('tgshark_markup', '20')}%)", "adm_ts_markup")],
-                [Button.inline(f"TG-Shark: {'🟢 ON' if get_setting('tgshark_status', 'on') == 'on' else '🔴 OFF'}", "adm_ts_toggle"), Button.inline("💰 Balance", "adm_ts_bal")],
-                [Button.inline("🧪 Test API", "adm_ts_test"), Button.inline("⬅️ API Hub", "adm_apihub")]]
-        await event.edit("🦈 <b>TG-Shark (Server 2 live stock)</b>", buttons=btns)
-        return True
-    if action_data == "ts_toggle":
-        set_setting("tgshark_status", "off" if get_setting("tgshark_status", "on") == "on" else "on")
-        return await phase8_admin(event, "tsset", uid, chat)
-    if action_data == "ts_bal":
-        res = await tgshark_request("getBalance")
-        await event.answer(str(res)[:190], alert=True)
-        return True
-    if action_data == "ts_test":
-        await event.answer("Testing TG-Shark...", alert=False)
-        parts = []
-        for act in ("getBalance", "getCountrys", "wallet"):
-            raw = await tgshark_request(act)
-            parts.append(f"<b>{act}</b>: <code>{html.escape(str(raw)[:250])}</code>")
-        await bot.send_message(chat, "🧪 <b>TG-Shark raw responses</b>\n\n" + "\n\n".join(parts) + "\n\n<i>If the format differs, send me the API docs and I will adapt the client.</i>")
-        return True
-    if action_data in ("ts_key", "ts_markup"):
-        async def f(conv):
-            if action_data == "ts_key":
-                r = await conv_ask(conv, "🔑 Send the TG-Shark API key:", want_msg=True)
-                set_setting("tgshark_key", r.raw_text.strip())
-                try:
-                    await r.delete()
-                except Exception:
-                    pass
-            else:
-                set_setting("tgshark_markup", int(await conv_ask(conv, "📈 Markup % over cost:")))
-            _ts_cache.update(at=0.0, data={})
-            await conv.send_message(f"{P_YES} Saved.")
-        await admin_flow(chat, f)
-        return True
     return False
 
 
@@ -8847,25 +6672,6 @@ async def bulk_qty_menu(e, uid, srv, key, title, unit, stock, back):
 
 
 # ---------------- Server 1 ----------------
-async def bulk_s1_qty_menu(e, uid, iso, title, unit, stock):
-    """Server 1 session quantity picker: only 3/5/9 plus a custom quantity."""
-    stock = max(0, int(stock))
-    btns = [
-        [Button.inline(f"{n} Sessions · {format_price(uid, unit * n)}", f"bs1b|{iso}|{n}|{unit}")]
-        for n in (3, 5, 9) if n <= stock
-    ]
-    btns.append([Button.inline("✏️ Custom Quantity", f"bs1custom|{iso}|{unit}|{stock}")])
-    btns.append([Button.inline("⬅️ Back", "bs1|1")])
-    await safe_show_message(
-        e,
-        f"🌐 <b>Server 1 – Buy Sessions</b>\n<b>{html.escape(title)}</b>\n"
-        f"📦 Available: <b>{stock}</b>\n💰 Per session: <b>{format_price(uid, unit)}</b>\n\n"
-        "Choose 3, 5, 9 sessions or enter a custom quantity.\n"
-        "<i>Unfilled quantity is refunded automatically.</i>",
-        buttons=btns,
-    )
-
-
 async def bulk_s1_page(e, uid, page=1):
     if not is_server1_online():
         return await safe_show_message(e, f"{P_NO} <b>Server 1 is currently disabled.</b>", buttons=[[Button.inline("Back", "catmenu|bulk")]])
@@ -8886,7 +6692,7 @@ async def bulk_s1_page(e, uid, page=1):
 
 async def bulk_s1_buy(e, uid, iso, n, hint):
     country = next((k for k, v in LZT_COUNTRIES.items() if v[0] == iso), None)
-    n, unit = max(1, int(n)), int(hint)
+    n, unit = max(1, min(int(n), BULK_MAX)), int(hint)
     if not country:
         return await safe_answer_cb(e, "❌ Unknown country.", alert=True)
     if uid in active_lzt_purchases:
@@ -8895,8 +6701,6 @@ async def bulk_s1_buy(e, uid, iso, n, hint):
     if not cached or cached[1] != unit:
         await safe_answer_cb(e, "Price/stock changed. Please pick again.", alert=True)
         return await bulk_s1_page(e, uid, 1)
-    if n > int(cached[0]):
-        return await safe_answer_cb(e, f"Only {int(cached[0])} sessions are currently available.", alert=True)
     total = unit * n
     async with get_user_lock(uid):
         cur.execute("UPDATE users SET balance = balance - ? WHERE user_id=? AND balance >= ?", (total, uid, total))
@@ -9057,28 +6861,7 @@ async def phase9_callbacks(e, uid, data):
         cached = cached_lzt_stock.get(DEFAULT_FKEY, {}).get(name) if name else None
         if not cached:
             return await safe_answer_cb(e, "No stock cached for this country.", alert=True) or True
-        await bulk_s1_qty_menu(e, uid, iso, f"{LZT_COUNTRIES[name][1]} {name}", cached[1], cached[0])
-        return True
-    if data.startswith("bs1custom|"):
-        _, iso, unit, stock = data.split("|")
-        country = next((k for k, v in LZT_COUNTRIES.items() if v[0] == iso), None)
-        cached = cached_lzt_stock.get(DEFAULT_FKEY, {}).get(country) if country else None
-        if not cached or int(cached[1]) != int(unit):
-            await safe_answer_cb(e, "Price/stock changed. Please choose the country again.", alert=True)
-            await bulk_s1_page(e, uid, 1)
-            return True
-        bulk_s1_custom_state[uid] = {"iso": iso, "unit": int(unit), "stock": int(cached[0])}
-        await safe_show_message(
-            e,
-            f"✏️ <b>Custom Session Quantity</b>\nAvailable: <b>{int(cached[0])}</b>\n"
-            f"Price per session: <b>{format_price(uid, int(unit))}</b>\n\n"
-            "Send the number of sessions you want to buy:",
-            buttons=[[Button.inline("❌ Cancel", "bs1custom_cancel")]],
-        )
-        return True
-    if data == "bs1custom_cancel":
-        bulk_s1_custom_state.pop(uid, None)
-        await bulk_s1_page(e, uid, 1)
+        await bulk_qty_menu(e, uid, 1, iso, f"{LZT_COUNTRIES[name][1]} {name}", cached[1], cached[0], "bs1|1")
         return True
     if data.startswith("bs1b|"):
         _, iso, n, price = data.split("|")
@@ -9117,9 +6900,6 @@ async def handle_start(e):
 
         if not is_bot_online() and not is_admin(uid):
             return await e.respond(f"{P_OFF} <b>Bot is currently under maintenance.</b> Please try again later.")
-
-        session_buy_state.pop(uid, None)
-        bulk_s1_custom_state.pop(uid, None)
         deposit_input.pop(uid, None)
 
         text = e.raw_text or ''
@@ -9190,9 +6970,6 @@ async def handle_all_messages(e):
             if await handle_sell_file(e, uid) is not False:
                 return
 
-        if e.file and (e.file.name or "").endswith(".session") and is_admin(uid) and has_perm(uid, "p_add_stock"):
-            return await admin_add_session_file(e, uid)
-
         if uid in waiting_proof and (e.photo or (e.raw_text and "http" in e.raw_text)):
             info = waiting_proof.pop(uid)
             final_amt = info['amount']
@@ -9225,7 +7002,6 @@ async def handle_all_messages(e):
         # Sirf EXACT menu button dabane par purani states clear hoti hain
         is_menu = t in MENU_LABELS
         if is_menu:
-            session_buy_state.pop(uid, None)
             deposit_input.pop(uid, None)
             waiting_proof.pop(uid, None)
             admin_dep_state.pop(uid, None)
@@ -9233,7 +7009,6 @@ async def handle_all_messages(e):
             wd_state.pop(uid, None)
             lzt_search_state.pop(uid, None)
             srv_search_state.pop(uid, None)
-            vn_search_state.pop(uid, None)
             lookup_search_state.pop(uid, None)
             logout_search_state.pop(uid, None)
             restore_state.pop(uid, None)
@@ -9278,47 +7053,6 @@ async def handle_all_messages(e):
                 return
             if await handle_phase6_text(e, uid, t):
                 return
-
-        if uid in bulk_s1_custom_state:
-            state = bulk_s1_custom_state[uid]
-            raw_qty = re.sub(r"[^\d]", "", text)
-            try:
-                qty = int(raw_qty)
-                if qty < 1:
-                    raise ValueError
-            except ValueError:
-                return await e.respond(f"{P_NO} Send a valid quantity using numbers only.")
-            if qty > state["stock"]:
-                return await e.respond(f"{P_WARN} Only {state['stock']} sessions are available.")
-            bulk_s1_custom_state.pop(uid, None)
-            return await bulk_s1_buy(e, uid, state["iso"], qty, state["unit"])
-
-        if uid in session_buy_state:
-            state = session_buy_state[uid]
-            try:
-                qty = int(re.sub(r'[^\d]', '', text))
-                if qty < 1:
-                    raise ValueError
-            except ValueError:
-                return await e.respond(f"{P_NO} Please enter a valid number.")
-
-            if qty > state['stock']:
-                return await e.respond(f"{P_WARN} <b>Not enough stock!</b> Max is {state['stock']}.")
-
-            disc_row = cur.execute("SELECT discount FROM users WHERE user_id=?", (uid,)).fetchone()
-            discount = disc_row[0] if disc_row else 0
-            total_cost = qty * state['price']
-            if discount > 0:
-                total_cost = int(total_cost * (100 - discount) / 100)
-
-            bal_row = cur.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
-            user_bal = bal_row[0] if bal_row else 0
-            if user_bal < total_cost:
-                return await e.respond(f"{P_NO} <b>Insufficient Balance!</b>\nYou need {P_INR}{total_cost} to buy {qty} sessions.")
-
-            session_buy_state.pop(uid, None)
-            await process_bulk_sessions(e, uid, qty, state, total_cost)
-            return
 
         if uid in deposit_input and deposit_input[uid]['step'] == 'wait_amt':
             try:
@@ -9370,7 +7104,7 @@ async def handle_all_messages(e):
         elif t == BTN_MORE:
             await show_more_menu(e, uid)
         elif t == BTN_API:
-            await show_vn_services(e, uid, 1)
+            await show_api_placeholder(e, uid)
         elif t == BTN_MARKET:
             await show_market(e, uid, 1)
         elif t == BTN_PROMO:
@@ -9466,140 +7200,10 @@ async def handle_callback_query(e):
         elif data == "cancel_action":
             deposit_input.pop(uid, None)
             waiting_proof.pop(uid, None)
-            session_buy_state.pop(uid, None)
             try:
                 await e.edit(f"{P_NO} <b>Cancelled.</b>")
             except MessageNotModifiedError:
                 pass
-
-        elif data.startswith("catmenu|"):
-            p = data.split("|")
-            await show_categories(e, p[1])
-
-        elif data.startswith("cat|"):
-            p = data.split("|")
-            await show_countries(e, p[1], p[2], 1)
-
-        elif data.startswith("pg_c|"):
-            p = data.split("|")
-            await show_countries(e, p[1], p[2], int(p[3]))
-
-        elif data.startswith("bc|"):
-            p = data.split("|")
-            await show_years(e, p[1], p[2], p[3])
-
-        elif data.startswith("by|"):
-            p = data.split("|")
-            if p[1] == 'single':
-                await show_account_info(e, p[2], p[3], p[4], p[5])
-            else:
-                country = resolve_country(p[2], p[3])
-                if not country:
-                    return await e.answer("❌ Stock changed, please go back and reselect.", alert=True)
-                await init_session_purchase(e, p[2], country, p[4], p[5])
-
-        elif data.startswith("pc|"):
-            p = data.split("|")
-            await confirm_purchase(e, p[1], p[2], p[3], p[4])
-
-        elif data.startswith("buy_cf|"):
-            p = data.split("|")
-            await process_purchase(e, p[1], p[2], p[3], p[4])
-
-        elif data.startswith("get_otp_again|"):
-            phone = data.split("|")[1]
-            if phone not in active_orders:
-                return await e.answer("⚠️ Session already logged out or expired.", alert=True)
-
-            order = active_orders[phone]
-            if order['uid'] != uid:
-                return await e.answer("❌ Ye order aapka nahi hai.", alert=True)
-            client = order['client']
-            start_time = order['start_time']
-
-            await e.answer("🔄 Fetching latest OTP...", alert=False)
-            try:
-                msgs = await client.get_messages(777000, limit=5)
-                latest_code = extract_login_code(msgs, start_time)
-
-                if latest_code:
-                    msg = otp_message(order, phone, latest_code, f"{P_YES} <b>Latest OTP Fetched!</b>")
-                    try:
-                        await e.edit(msg, buttons=otp_buttons(phone))
-                    except MessageNotModifiedError:
-                        pass
-                else:
-                    await e.answer("⏳ No new OTP found yet. Try again in a few seconds.", alert=True)
-            except Exception as ex:
-                logger.warning(f"get_otp_again error {phone}: {ex}")
-                await e.answer("❌ Error fetching OTP.", alert=True)
-
-        elif data.startswith("logout_bot|"):
-            phone = data.split("|")[1]
-            order = active_orders.get(phone)
-            if not order:
-                return await e.answer("⚠️ No active order found or already logged out.", alert=True)
-            if order['uid'] != uid:
-                return await e.answer("❌ Ye order aapka nahi hai.", alert=True)
-            try:
-                await render_sessions(e, phone)
-            except Exception as ex:
-                logger.error(f"Sessions list error: {ex}")
-                await e.answer("❌ Session list fetch nahi ho payi. Thodi der baad try karo.", alert=True)
-
-        elif data.startswith("lo_dev|") or data.startswith("lo_all|"):
-            p = data.split("|")
-            phone = p[1]
-            order = active_orders.get(phone)
-            if not order:
-                return await e.answer("⚠️ No active order found or already logged out.", alert=True)
-            if order['uid'] != uid:
-                return await e.answer("❌ Ye order aapka nahi hai.", alert=True)
-            try:
-                if p[0] == "lo_dev":
-                    h = int(p[2])
-                    res = await order['client'](GetAuthorizationsRequest())
-                    target = next((a for a in res.authorizations if a.hash == h and not a.current), None)
-                    if not target:
-                        return await render_sessions(e, phone, f"{P_WARN} Ye device pehle hi logout ho chuka hai.")
-                    await order['client'](ResetAuthorizationRequest(hash=h))
-                    note = f"{P_YES} <b>Device logout ho gaya:</b> {html.escape(target.device_model or 'Unknown')}"
-                else:
-                    await order['client'](ResetAuthorizationsRequest())
-                    note = f"{P_YES} <b>Saare dusre devices logout ho gaye.</b>"
-                await render_sessions(e, phone, note)
-            except Exception as ex:
-                logger.error(f"Device logout error: {ex}")
-                if "FRESH_RESET" in str(ex).upper():
-                    await e.answer("⚠️ Telegram rule: dusre devices tabhi hat sakte hain jab bot ka session 24 ghante se purana ho. Baad me try karo.", alert=True)
-                else:
-                    await e.answer("❌ Device logout nahi ho paya. Thodi der baad try karo.", alert=True)
-
-        elif data.startswith("logout_no|"):
-            phone = data.split("|")[1]
-            order = active_orders.get(phone)
-            if not order or order['uid'] != uid:
-                return await e.answer("⚠️ No active order found.", alert=True)
-            await e.edit(f"↩️ <b>Logout cancelled.</b>\n{P_PHONE} <code>{phone}</code>\nOTP dobara chahiye to neeche button dabao.", buttons=otp_buttons(phone))
-
-        elif data.startswith("logout_cf|"):
-            phone = data.split("|")[1]
-            order = active_orders.get(phone)
-            if not order:
-                return await e.answer("⚠️ No active order found or already logged out.", alert=True)
-            if order['uid'] != uid:
-                return await e.answer("❌ Ye order aapka nahi hai.", alert=True)
-            order = active_orders.pop(phone)
-            try:
-                await order['client'].log_out()
-            except Exception:
-                pass
-            try:
-                await order['client'].disconnect()
-            except Exception:
-                pass
-            delete_session_files(order['sess'])
-            await e.edit(f"{P_YES} <b>Session Finished & Logged out successfully.</b>")
 
         elif data.startswith("page_purchases_"):
             await send_purchase_page(e, uid, int(data.split("_")[2]))
@@ -9725,9 +7329,7 @@ async def main():
         for _k, _v in (("ref_mode", "percent"), ("ref_trigger", "every"), ("ref_bonus", "1")):
             cur.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (_k, _v))
         db.commit()
-    await recover_pending_orders()
     asyncio.create_task(cache_lzt_stock_loop())
-    await recover_vn_orders()
     asyncio.create_task(fight_expiry_loop())
     asyncio.create_task(upi_expiry_loop())
     asyncio.create_task(api_health_loop())
